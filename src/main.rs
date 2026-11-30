@@ -432,11 +432,7 @@ fn fill(w: &AppWindow, a: &App) {
                         _ => String::new(),
                     }),
                     ping_hint: ss(if st == 1 && !c.colo.is_empty() {
-                        tf!(
-                            "Cloudflare data center: {} (nearest to the proxy exit). Latency is one request through the proxy ≈ ping to the proxy server",
-                            "Дата-центр Cloudflare: {} (ближайший к выходу прокси). Отклик — один запрос через прокси ≈ пинг до сервера прокси",
-                            c.colo,
-                        )
+                        tf!("Cloudflare data center: {} — nearest to the proxy", "Дата-центр Cloudflare: {} — ближайший к прокси", c.colo)
                     } else {
                         String::new()
                     }),
