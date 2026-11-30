@@ -431,6 +431,15 @@ fn fill(w: &AppWindow, a: &App) {
                         2 => a.check_errors.get(&p.id).cloned().unwrap_or_else(|| t!("not responding", "не отвечает").into()),
                         _ => String::new(),
                     }),
+                    ping_hint: ss(if st == 1 && !c.colo.is_empty() {
+                        tf!(
+                            "Cloudflare data center: {} (nearest to the proxy exit). Latency is one request through the proxy ≈ ping to the proxy server",
+                            "Дата-центр Cloudflare: {} (ближайший к выходу прокси). Отклик — один запрос через прокси ≈ пинг до сервера прокси",
+                            c.colo,
+                        )
+                    } else {
+                        String::new()
+                    }),
                     state: st,
                     port: ss(port.map(|x| x.port.to_string()).unwrap_or_default()),
                     port_state: ps,

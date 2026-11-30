@@ -201,6 +201,8 @@ pub struct Check {
     pub exit_ip: String,
     /// Код страны (ISO, «NL»).
     pub country: String,
+    /// Дата-центр Cloudflare, куда пришёл запрос проверки (`colo=`, «AMS») — ближайший к выходу прокси.
+    pub colo: String,
     /// Когда, «ЧЧ:ММ».
     pub at: String,
 }

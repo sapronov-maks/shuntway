@@ -15,10 +15,10 @@ const TIMEOUT: Duration = Duration::from_secs(8);
 /// Одновременно проверяем не больше стольких прокси («Проверить все» на 500 — порциями).
 pub const PARALLEL: usize = 20;
 
-/// `ip=…` и `loc=…` из ответа Cloudflare.
-pub fn parse_trace(body: &str) -> (String, String) {
+/// `ip=…`, `loc=…` и `colo=…` (дата-центр Cloudflare) из ответа Cloudflare.
+pub fn parse_trace(body: &str) -> (String, String, String) {
     let get = |k: &str| body.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
-    (get("ip="), get("loc=").to_ascii_uppercase())
+    (get("ip="), get("loc=").to_ascii_uppercase(), get("colo=").to_ascii_uppercase())
 }
 
 fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
@@ -208,11 +208,11 @@ fn short_err(e: &str) -> String {
 fn finish(r: Result<(String, u32), String>) -> (Check, Option<String>) {
     let at = crate::core::clock()[..5].to_string();
     let r = r.and_then(|(body, ms)| {
-        let (ip, loc) = parse_trace(&body);
-        if ip.is_empty() { Err(t!("response without IP", "ответ без IP").to_string()) } else { Ok((ip, loc, ms)) }
+        let (ip, loc, colo) = parse_trace(&body);
+        if ip.is_empty() { Err(t!("response without IP", "ответ без IP").to_string()) } else { Ok((ip, loc, colo, ms)) }
     });
     match r {
-        Ok((exit_ip, country, ms)) => (Check { ok: true, ms, exit_ip, country, at }, None),
+        Ok((exit_ip, country, colo, ms)) => (Check { ok: true, ms, exit_ip, country, colo, at }, None),
         Err(e) => (Check { ok: false, at, ..Default::default() }, Some(e)),
     }
 }
@@ -327,8 +327,9 @@ mod tests {
 
     #[test]
     fn trace_parse() {
-        let body = "fl=1\nh=www.cloudflare.com\nip=203.0.113.12\nts=1\nloc=nl\nwarp=off\n";
-        assert_eq!(parse_trace(body), ("203.0.113.12".into(), "NL".into()));
+        let body = "fl=1\nh=www.cloudflare.com\nip=203.0.113.12\nts=1\ncolo=ams\nloc=nl\nwarp=off\n";
+        assert_eq!(parse_trace(body), ("203.0.113.12".into(), "NL".into(), "AMS".into()));
+        assert_eq!(parse_trace("ip=203.0.113.12\nloc=NL\n").2, "", "старый ответ без colo");
     }
 
     /// Живая проверка: `XD_TEST_PROXY=http://логин:пароль@хост:порт cargo test --lib live_proxy -- --ignored`.

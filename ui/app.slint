@@ -15,6 +15,7 @@ export struct ProxyRow {
     type: string,
     country: string,
     ping: string,
+    ping-hint: string, // подсказка к отклику: дата-центр Cloudflare
     state: int,        // 0 не проверен, 1 отвечает, 2 не отвечает
     port: string,
     port-state: int,   // 0 нет порта, 1 работает, 2 занят, 3 выключено
@@ -1365,10 +1366,24 @@ export component AppWindow inherits Window {
                                                 }
                                             }
 
-                                            // Отклик + кнопка ↻ у выбранной строки
+                                            // Отклик + кнопка ↻ у выбранной строки + подсказка ping-hint
                                             Rectangle {
                                                 width: root.exit-col-ping;
                                                 clip: true;
+
+                                                TouchArea {
+                                                    clicked => {
+                                                        root.selected-proxy = p.id;
+                                                        root.select-proxy(p.id);
+                                                    }
+                                                    changed has-hover => {
+                                                        if self.has-hover {
+                                                            root.show-hint(p.ping-hint);
+                                                        } else {
+                                                            root.hide-hint(p.ping-hint);
+                                                        }
+                                                    }
+                                                }
 
                                                 HorizontalLayout {
                                                     spacing: 6px;
