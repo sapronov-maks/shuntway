@@ -356,8 +356,14 @@ msgid "Internet via Xray only"
 msgstr "В интернет только через Xray"
 
 #: ui/app.slint:2477
-msgid "Windows filters (WFP): if Xray crashes, \"Off\" is clicked, or the app is closed, internet is blocked until you turn protection off here. Local network still works. With protection on, choose an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct."
-msgstr "Фильтры Windows (WFP): упал Xray, нажато «Выключено» или приложение закрыто — интернета нет, пока защиту не выключить здесь. Локальная сеть работает. С защитой выбирайте режим «Всё…»: в «Только порты» работают только порты, в «Порты и программы» «остальное» идёт напрямую."
+msgid "Attention!"
+msgstr "Внимание!"
+
+msgid "While protection is on, only Xray can reach the internet. If Xray crashes, the app is switched off or closed, there is no internet at all until you turn protection off here. The local network keeps working."
+msgstr "Пока защита включена, в интернет выходит только Xray. Если Xray упадёт, приложение выключат или закроют — интернета не будет совсем, пока не выключить защиту здесь. Локальная сеть работает."
+
+msgid "What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses Windows filters (WFP); the Windows firewall rules are not changed."
+msgstr "Зачем: ни одна программа не уйдёт в интернет мимо VPN, даже если VPN оборвался. Включайте вместе с режимом «Всё…»: в «Только порты» работают только порты, а в «Порты и программы» всё остальное идёт напрямую. Сделано фильтрами Windows (WFP), правила брандмауэра Windows не меняются."
 
 #: ui/app.slint:2499
 msgid "SETTINGS BACKUP"

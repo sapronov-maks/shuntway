@@ -1,6 +1,6 @@
 [package]
 name = "shuntway"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight Xray client for Windows: every app, port and site gets its own exit"
 license = "GPL-3.0-only"
