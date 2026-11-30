@@ -147,8 +147,8 @@ mod tests {
     /// Ссылка VLESS + Reality + XHTTP (ключи выдуманные): лимиты XMUX — в параметре extra.
     #[test]
     fn vless_xhttp_extra() {
-        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@198.51.100.7:443?encryption=none&security=reality&sni=s.example.org&fp=chrome&pbk=KEY&sid=ab12&type=xhttp&path=%2Fxh%2Fp1&mode=stream-one&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A2%2C%22cMaxReuseTimes%22%3A0%2C%22hMaxRequestTimes%22%3A%22600-900%22%2C%22hMaxReusableSecs%22%3A%221800-3000%22%7D%7D#NL-Xray").unwrap();
-        assert_eq!(p.name, "NL-Xray");
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@198.51.100.7:443?encryption=none&security=reality&sni=s.example.org&fp=chrome&pbk=KEY&sid=ab12&type=xhttp&path=%2Fxh%2Fp1&mode=stream-one&extra=%7B%22xmux%22%3A%7B%22maxConnections%22%3A2%2C%22cMaxReuseTimes%22%3A0%2C%22hMaxRequestTimes%22%3A%22600-900%22%2C%22hMaxReusableSecs%22%3A%221800-3000%22%7D%7D#Demo-XHTTP").unwrap();
+        assert_eq!(p.name, "Demo-XHTTP");
         let ProxyKind::Vless(v) = p.kind else { panic!() };
         assert_eq!(v.path, "/xh/p1");
         assert_eq!(v.extra["xmux"]["maxConnections"], 2);

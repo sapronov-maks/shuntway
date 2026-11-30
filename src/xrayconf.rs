@@ -301,8 +301,8 @@ pub mod tests {
             check: None,
         });
         s.groups.push(Group { id: "g2".into(), name: "GitHub".into(), proxies: (1..=500).map(|i| Proxy { id: format!("gh{i}"), name: String::new(), kind: http("203.0.113.10", 8000 + i as u16), check: None }).collect() });
-        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: "Brave".into(), target: Target::Proxy("nl".into()), sites: false });
-        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18120, name: "Comet".into(), target: Target::Proxy("gh7".into()), sites: true });
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: "Browser".into(), target: Target::Proxy("nl".into()), sites: false });
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18120, name: "Browser 2".into(), target: Target::Proxy("gh7".into()), sites: true });
         s.programs.push(Program { name: "Battle.net".into(), root: r"C:\Games\Battle.net".into(), files: vec![], target: Target::Proxy("nls".into()) });
         s.programs.push(Program { name: "Discord".into(), root: String::new(), files: vec![r"C:\D\Discord.exe".into()], target: Target::Port(18119) });
         s.sites.push(Site { domain: "github.com".into(), extra: vec!["140.82.112.0/20".into()], target: Target::Proxy("gh1".into()) });

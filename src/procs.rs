@@ -168,9 +168,9 @@ pub fn is_shared_exe(exe: &str) -> bool {
 
 /// Группирует снимок процессов по программам (чистая функция).
 /// Процесс принадлежит программе родителя, если его exe внутри корня родителя (language_server внутри
-/// Antigravity); иначе — своей (лаунчер и терминал не поглощают запущенные ими программы).
+/// CodeEditor); иначе — своей (лаунчер и терминал не поглощают запущенные ими программы).
 /// Процессы из `C:\Windows\` и общие файлы (`node.exe`…) своих групп не образуют.
-/// Запущенное программой вне её корня (agy.exe, node.exe, игра из Steam) показывается и у родителя:
+/// Запущенное программой вне её корня (cli.exe, node.exe, игра из Steam) показывается и у родителя:
 /// в `files` с `outside_root = true`.
 pub fn group(procs: &[Proc]) -> Vec<Group> {
     let mut by_pid: HashMap<u32, usize> = HashMap::with_capacity(procs.len());
@@ -396,8 +396,8 @@ mod tests {
             r"C:\Program Files\Google\Chrome"
         );
         assert_eq!(
-            program_root(r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe"),
-            r"C:\Users\u\AppData\Local\Programs\Antigravity"
+            program_root(r"C:\Users\u\AppData\Local\Programs\CodeEditor\CodeEditor.exe"),
+            r"C:\Users\u\AppData\Local\Programs\CodeEditor"
         );
         assert_eq!(
             program_root(r"C:\Games\Battle.net\Battle.net.exe"),
@@ -437,41 +437,41 @@ mod tests {
         assert!(is_shared_exe(r"C:\Windows\explorer.exe"));
         assert!(is_shared_exe(r"C:\Program Files\Git\bin\bash.exe"));
         assert!(is_shared_exe(r"C:\Program Files\PowerShell\7\pwsh.exe"));
-        assert!(!is_shared_exe(r"C:\Users\u\.antigravity\bin\agy.exe"));
+        assert!(!is_shared_exe(r"C:\Users\u\.codeeditor\bin\cli.exe"));
         assert!(!is_shared_exe(r"C:\Program Files\Google\Chrome\Application\chrome.exe"));
     }
 
     #[test]
-    fn group_antigravity_tree() {
+    fn group_editor_tree() {
         let procs = vec![
             // Windows-процессы не образуют групп сами по себе.
             Proc { pid: 100, ppid: 4, exe: r"C:\Windows\explorer.exe".into() },
             Proc { pid: 101, ppid: 100, exe: r"C:\Windows\System32\svchost.exe".into() },
-            // Antigravity: 3 процесса + language_server внутри корня + agy.exe + node.exe.
+            // CodeEditor: 3 процесса + language_server внутри корня + cli.exe + node.exe.
             Proc {
                 pid: 200,
                 ppid: 100,
-                exe: r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe".into(),
+                exe: r"C:\Users\u\AppData\Local\Programs\CodeEditor\CodeEditor.exe".into(),
             },
             Proc {
                 pid: 201,
                 ppid: 200,
-                exe: r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe".into(),
+                exe: r"C:\Users\u\AppData\Local\Programs\CodeEditor\CodeEditor.exe".into(),
             },
             Proc {
                 pid: 202,
                 ppid: 200,
-                exe: r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe".into(),
+                exe: r"C:\Users\u\AppData\Local\Programs\CodeEditor\CodeEditor.exe".into(),
             },
             Proc {
                 pid: 203,
                 ppid: 201,
-                exe: r"C:\Users\u\AppData\Local\Programs\Antigravity\resources\app\extensions\ag\bin\language_server_windows_x64.exe".into(),
+                exe: r"C:\Users\u\AppData\Local\Programs\CodeEditor\resources\app\extensions\ce\bin\language_server_windows_x64.exe".into(),
             },
             Proc {
                 pid: 204,
                 ppid: 200,
-                exe: r"C:\Users\u\.antigravity\bin\agy.exe".into(),
+                exe: r"C:\Users\u\.codeeditor\bin\cli.exe".into(),
             },
             Proc {
                 pid: 205,
@@ -481,13 +481,13 @@ mod tests {
         ];
 
         let groups = group(&procs);
-        // agy.exe — ещё и своя группа (.antigravity): его можно выбрать и отдельно.
+        // cli.exe — ещё и своя группа (.codeeditor): его можно выбрать и отдельно.
         assert_eq!(groups.len(), 2, "{groups:?}");
-        let g = groups.iter().find(|g| g.name == "Antigravity").unwrap();
-        assert_eq!(g.name, "Antigravity");
-        assert_eq!(g.root, r"C:\Users\u\AppData\Local\Programs\Antigravity");
-        assert_eq!(g.main_exe, r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe");
-        // 3 × Antigravity.exe + language_server + agy.exe (запущен ею вне корня); node.exe — у agy.
+        let g = groups.iter().find(|g| g.name == "CodeEditor").unwrap();
+        assert_eq!(g.name, "CodeEditor");
+        assert_eq!(g.root, r"C:\Users\u\AppData\Local\Programs\CodeEditor");
+        assert_eq!(g.main_exe, r"C:\Users\u\AppData\Local\Programs\CodeEditor\CodeEditor.exe");
+        // 3 × CodeEditor.exe + language_server + cli.exe (запущен ею вне корня); node.exe — у cli.
         assert_eq!(g.count, 5);
         assert_eq!(g.files.len(), 3);
 
@@ -495,12 +495,12 @@ mod tests {
         assert!(!ls.outside_root);
         assert!(!ls.shared);
 
-        let agy = g.files.iter().find(|f| f.exe.ends_with("agy.exe")).unwrap();
-        assert!(agy.outside_root);
-        assert!(!agy.shared);
+        let cli = g.files.iter().find(|f| f.exe.ends_with("cli.exe")).unwrap();
+        assert!(cli.outside_root);
+        assert!(!cli.shared);
 
-        let agy_group = groups.iter().find(|g| g.name == ".antigravity").unwrap();
-        let node = agy_group.files.iter().find(|f| f.exe.ends_with("node.exe")).unwrap();
+        let cli_group = groups.iter().find(|g| g.name == ".codeeditor").unwrap();
+        let node = cli_group.files.iter().find(|f| f.exe.ends_with("node.exe")).unwrap();
         assert!(node.outside_root);
         assert!(node.shared);
     }
@@ -531,13 +531,13 @@ mod tests {
             Proc { pid: 1, ppid: 0, exe: r"C:\Windows\explorer.exe".into() },
             Proc { pid: 2, ppid: 1, exe: r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.0_x64\WindowsTerminal.exe".into() },
             Proc { pid: 3, ppid: 2, exe: r"C:\Program Files\PowerShell\7\pwsh.exe".into() },
-            Proc { pid: 4, ppid: 3, exe: r"C:\Users\u\AppData\Local\Programs\Antigravity\Antigravity.exe".into() },
+            Proc { pid: 4, ppid: 3, exe: r"C:\Users\u\AppData\Local\Programs\CodeEditor\CodeEditor.exe".into() },
             Proc { pid: 5, ppid: 1, exe: r"C:\Program Files (x86)\Steam\steam.exe".into() },
             Proc { pid: 6, ppid: 5, exe: r"D:\Games\SomeGame\Game.exe".into() },
         ];
         let groups = group(&procs);
         let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
-        assert!(names.contains(&"Antigravity") && names.contains(&"SomeGame") && names.contains(&"Steam"), "{names:?}");
+        assert!(names.contains(&"CodeEditor") && names.contains(&"SomeGame") && names.contains(&"Steam"), "{names:?}");
         let steam = groups.iter().find(|g| g.name == "Steam").unwrap();
         assert!(steam.files.iter().any(|f| f.exe.ends_with("Game.exe") && f.outside_root));
         assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("powershell") || *n == "7"), "{names:?}");

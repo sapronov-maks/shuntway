@@ -426,8 +426,8 @@ msgid "Address"
 msgstr "Адрес"
 
 #: ui/app.slint:2827
-msgid "e.g., Brave"
-msgstr "например, Brave"
+msgid "e.g., Firefox"
+msgstr "например, Firefox"
 
 #: ui/app.slint:2850
 msgid "Create and copy"

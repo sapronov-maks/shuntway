@@ -9,6 +9,8 @@ a direct connection. Only what you choose goes through a proxy; everything else 
 The interface is in English and Russian. By default it follows the Windows language, and you can switch it in
 Settings → General.
 
+![Exits: proxies with exit IP, country and latency](screenshots/exits-en.png)
+
 ## Features
 
 - **Ports**: local proxy ports (HTTP and SOCKS5), each one sending traffic to its own exit. Point a browser or any
@@ -40,6 +42,12 @@ Settings → General.
 - **Quiet**: apart from that daily check, nothing runs in the background.
 - Windows proxy settings, WinHTTP, DNS and the firewall are left as they are.
 
+| Ports | Settings |
+|---|---|
+| ![Local proxy ports, each with its own exit](screenshots/ports-en.png) | ![Language, startup, updates and leak protection](screenshots/general-en.png) |
+
+Screenshots use example addresses (203.0.113.x, 198.51.100.x).
+
 ## Install
 
 1. Download `shuntway.exe` from the [latest release](https://github.com/sapronov-maks/shuntway/releases/latest).
@@ -58,7 +66,9 @@ Settings are stored in `%APPDATA%\Shuntway\settings.json`. Proxy passwords are k
 Xray and working files are stored in `%LOCALAPPDATA%\Shuntway\`. A settings backup (**Save to file…**) also has
 passwords in plain text, so keep it private.
 
-If leak protection ever blocks your internet and the window won't open, run `shuntway.exe --unblock`.
+If leak protection has cut off your internet, open the window (the tray icon, or run `shuntway.exe` again) and
+turn off **Settings → General → Leak protection → Internet via Xray only**. If the window won't open at all, run
+`shuntway.exe --unblock`: it removes the filters the same way.
 
 ## Build
 

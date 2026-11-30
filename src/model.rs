@@ -549,7 +549,7 @@ mod tests {
         let mut s = Settings::first_run();
         s.groups[0].proxies.push(Proxy { id: "nl".into(), name: "NL :8001".into(), kind: http("203.0.113.10", 8001), check: None });
         s.groups.push(Group { id: "g2".into(), name: "GitHub".into(), proxies: vec![Proxy { id: "gh1".into(), name: String::new(), kind: http("203.0.113.10", 8080), check: None }] });
-        s.ports.push(Port { listen: loopback(), port: 18119, name: "Brave".into(), target: Target::Proxy("nl".into()), sites: false });
+        s.ports.push(Port { listen: loopback(), port: 18119, name: "Browser".into(), target: Target::Proxy("nl".into()), sites: false });
         s
     }
 
@@ -585,8 +585,8 @@ mod tests {
 
     #[test]
     fn program_values() {
-        let p = Program { name: "A".into(), root: r"C:\Apps\A".into(), files: vec![r"C:\x\agy.exe".into(), "node.exe".into()], target: Target::Direct };
-        assert_eq!(p.xray_process(), vec!["C:/Apps/A/", "C:/x/agy.exe", "node"]);
+        let p = Program { name: "A".into(), root: r"C:\Apps\A".into(), files: vec![r"C:\x\cli.exe".into(), "node.exe".into()], target: Target::Direct };
+        assert_eq!(p.xray_process(), vec!["C:/Apps/A/", "C:/x/cli.exe", "node"]);
     }
 
     #[test]
