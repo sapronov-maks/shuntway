@@ -670,21 +670,25 @@ fn on_menu_event(id: &str) {
 // ── Проверки
 
 /// «Проверить все»: HTTP и SOCKS5 — напрямую; VLESS и HTTPS — через свой порт, как одиночная проверка (порт есть,
-/// не занят чужим, «Включено» без ошибки и не «Всё через VPN», где порт ведёт в выход VPN). Без такого порта VLESS
-/// и HTTPS не проверяются и прежний результат не трогается — иначе рабочие выходы попали бы в «Не отвечают».
+/// не занят чужим, «Включено» без ошибки и не «Всё через VPN», где порт ведёт в выход VPN), а без такого порта —
+/// через временный Xray только для проверки. Не проверяются, только пока Xray не скачан.
 fn run_checks(all: Vec<(String, ProxyKind)>) {
     let total = all.len();
     let items: Vec<(String, check::How)> = {
         let a = app();
         let ready = a.s.enabled && a.failure.is_none();
+        let exe = a.exe();
         all.into_iter()
             .filter_map(|(id, kind)| {
                 if !matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Http(ProxyServer { tls: true, .. })) {
                     return Some((id, check::How::Direct(Box::new(kind))));
                 }
                 let all_vpn = a.s.mode == Mode::AllVpn && a.s.vpn.as_deref() != Some(id.as_str());
-                let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(id.clone()) && !a.busy.contains_key(&x.port)).map(|x| x.port)?;
-                (ready && !all_vpn).then_some((id, check::How::Port(port)))
+                let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(id.clone()) && !a.busy.contains_key(&x.port)).map(|x| x.port);
+                match port {
+                    Some(port) if ready && !all_vpn => Some((id, check::How::Port(port))),
+                    _ => exe.clone().map(|x| (id, check::How::TempXray(x, Box::new(kind)))),
+                }
             })
             .collect()
     };
@@ -693,8 +697,8 @@ fn run_checks(all: Vec<(String, ProxyKind)>) {
         if skipped > 0 {
             show_message(
                 tf!(
-                    "VLESS and HTTPS are checked via port: port and On required (skipped: {skipped})",
-                    "VLESS и HTTPS проверяются через порт: нужен порт и «Включено» (не проверено: {skipped})",
+                    "VLESS and HTTPS are checked via Xray, and it is not downloaded yet (skipped: {skipped})",
+                    "VLESS и HTTPS проверяются через Xray, а он ещё не скачан (не проверено: {skipped})",
                 ),
                 true,
             );
@@ -717,8 +721,8 @@ fn run_checks(all: Vec<(String, ProxyKind)>) {
             if skipped > 0 {
                 show_message(
                     tf!(
-                        "Checked proxies: {n}; VLESS and HTTPS without active port skipped: {skipped}",
-                        "Проверено прокси: {n}; VLESS и HTTPS без рабочего порта не проверены: {skipped}",
+                        "Checked proxies: {n}; VLESS and HTTPS skipped — Xray is not downloaded yet: {skipped}",
+                        "Проверено прокси: {n}; VLESS и HTTPS не проверены — Xray ещё не скачан: {skipped}",
                     ),
                     false,
                 );
@@ -734,6 +738,7 @@ fn run_checks(all: Vec<(String, ProxyKind)>) {
 /// В «Всё через VPN» порт ведёт в выход VPN, а не в свой прокси: через порт не проверяем (иначе прокси
 /// запишется IP выхода VPN).
 fn check_one(id: String) {
+    let exe = app().exe();
     let (kind, port, enabled, all_vpn) = {
         let a = app();
         let Some(p) = a.s.proxy(&id) else { return };
@@ -755,14 +760,20 @@ fn check_one(id: String) {
             app().set_check(&id, c, e.clone());
         }
         let mut msg = None;
+        // VLESS / HTTPS без рабочего порта (нет порта, выключено, «Всё через VPN») — временным Xray.
+        let temp = vless && !(port.is_some() && enabled && !all_vpn);
         match (port, enabled) {
-            _ if all_vpn && vless => {
-                msg = Some(tf!(
-                    "In \"All via VPN\" mode port routes via VPN exit — cannot check {}",
-                    "В режиме «Всё через VPN» порт идёт через выход VPN — {} так не проверить",
-                    kind.type_name(),
-                ))
-            }
+            _ if temp => match &exe {
+                Some(x) => {
+                    let (pc, pe) = core::check_via_temp_xray(x, &kind);
+                    let ok = pc.ok;
+                    app().set_check(&id, pc, pe.clone());
+                    if !ok {
+                        msg = pe;
+                    }
+                }
+                None => msg = Some(tf!("{} is checked via Xray, and it is not downloaded yet", "{} проверяется через Xray, а он ещё не скачан", kind.type_name())),
+            },
             (Some(_), true) if all_vpn => {}
             (Some(port), true) if direct_ok || vless => {
                 let (pc, pe) = check::via_port(port);
@@ -776,7 +787,6 @@ fn check_one(id: String) {
                     msg = Some(tf!("Proxy responds, but port {port} does not: {}", "Прокси отвечает, а порт {port} — нет: {}", pe.unwrap_or_default()));
                 }
             }
-            _ if vless => msg = Some(tf!("{} is checked via port: port and On required", "{} проверяется через порт: нужен порт и «Включено»", kind.type_name())),
             _ => {}
         }
         if msg.is_none() && !direct_ok && !vless {

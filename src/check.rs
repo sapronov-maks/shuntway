@@ -27,6 +27,9 @@ fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
     for a in addrs {
         match TcpStream::connect_timeout(&a, TIMEOUT) {
             Ok(s) => {
+                // Без Nagle: иначе маленький запрос после рукопожатия ждёт подтверждения (delayed ACK Windows)
+                // и отклик выходит на 100–200 мс больше настоящего.
+                let _ = s.set_nodelay(true);
                 let _ = s.set_read_timeout(Some(TIMEOUT));
                 let _ = s.set_write_timeout(Some(TIMEOUT));
                 return Ok(s);
@@ -66,7 +69,9 @@ fn read_response(s: &mut impl Read) -> Result<String, String> {
 }
 
 /// HTTPS-запрос к Cloudflare поверх уже открытого туннеля (корни сертификатов — встроенные, как у ureq).
-fn https_get(stream: TcpStream) -> Result<String, String> {
+/// Возвращает ответ и отклик: время одного запроса, когда туннель и TLS уже готовы (≈ один «туда-обратно»
+/// через прокси, как «задержка» в других клиентах), а не всей проверки с подключением и рукопожатиями.
+fn https_get(stream: TcpStream) -> Result<(String, u32), String> {
     use std::sync::{Arc, OnceLock};
     static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     let cfg = CFG
@@ -86,13 +91,18 @@ fn https_get(stream: TcpStream) -> Result<String, String> {
     let name = rustls::pki_types::ServerName::try_from(TRACE_HOST).map_err(|e| e.to_string())?.to_owned();
     let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| format!("TLS: {e}"))?;
     let mut tls = rustls::StreamOwned::new(conn, stream);
+    while tls.conn.is_handshaking() {
+        tls.conn.complete_io(&mut tls.sock).map_err(|e| format!("TLS: {}", short_err(&e.to_string())))?;
+    }
     let req = format!("GET {TRACE_PATH} HTTP/1.1\r\nHost: {TRACE_HOST}\r\nUser-Agent: curl/8\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+    let t = Instant::now();
     tls.write_all(req.as_bytes()).map_err(|e| format!("TLS: {}", short_err(&e.to_string())))?;
-    read_response(&mut tls)
+    let body = read_response(&mut tls)?;
+    Ok((body, t.elapsed().as_millis() as u32))
 }
 
 /// Через HTTP-прокси: CONNECT с логином и паролем как есть, дальше HTTPS.
-fn via_http(host: &str, port: u16, user: &str, pass: &str) -> Result<String, String> {
+fn via_http(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u32), String> {
     use base64::Engine;
     let mut s = connect(host, port)?;
     let mut req = format!("CONNECT {TRACE_HOST}:443 HTTP/1.1\r\nHost: {TRACE_HOST}:443\r\n");
@@ -125,7 +135,7 @@ fn via_http(host: &str, port: u16, user: &str, pass: &str) -> Result<String, Str
 }
 
 /// Через SOCKS5: логин/пароль (RFC 1929), адрес — доменом (разрешает сам прокси).
-fn via_socks(host: &str, port: u16, user: &str, pass: &str) -> Result<String, String> {
+fn via_socks(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u32), String> {
     let mut s = connect(host, port)?;
     let io = |e: std::io::Error| short_err(&e.to_string());
     let methods: &[u8] = if user.is_empty() { &[5, 1, 0] } else { &[5, 2, 0, 2] };
@@ -195,34 +205,33 @@ fn short_err(e: &str) -> String {
     }
 }
 
-fn finish(t: Instant, r: Result<String, String>) -> (Check, Option<String>) {
+fn finish(r: Result<(String, u32), String>) -> (Check, Option<String>) {
     let at = crate::core::clock()[..5].to_string();
-    let r = r.and_then(|body| {
+    let r = r.and_then(|(body, ms)| {
         let (ip, loc) = parse_trace(&body);
-        if ip.is_empty() { Err(t!("response without IP", "ответ без IP").to_string()) } else { Ok((ip, loc)) }
+        if ip.is_empty() { Err(t!("response without IP", "ответ без IP").to_string()) } else { Ok((ip, loc, ms)) }
     });
     match r {
-        Ok((exit_ip, country)) => (Check { ok: true, ms: t.elapsed().as_millis() as u32, exit_ip, country, at }, None),
+        Ok((exit_ip, country, ms)) => (Check { ok: true, ms, exit_ip, country, at }, None),
         Err(e) => (Check { ok: false, at, ..Default::default() }, Some(e)),
     }
 }
 
-/// Проверка прокси напрямую (без Xray). VLESS и HTTPS-прокси так не проверить — только через порт.
+/// Проверка прокси напрямую (без Xray). VLESS и HTTPS-прокси так не проверить — через порт или временный Xray
+/// (`core::check_via_temp_xray`).
 pub fn proxy(kind: &ProxyKind) -> (Check, Option<String>) {
-    let t = Instant::now();
     let r = match kind {
         ProxyKind::Http(s) if s.tls => Err(t!("HTTPS proxy is checked via port", "HTTPS-прокси проверяется через порт").into()),
         ProxyKind::Http(s) => via_http(&s.address, s.port, &s.user, &s.pass),
         ProxyKind::Socks(s) => via_socks(&s.address, s.port, &s.user, &s.pass),
-        ProxyKind::Vless(_) => Err(t!("VLESS is checked via port only", "VLESS проверяется только через порт").into()),
+        ProxyKind::Vless(_) => Err(t!("VLESS is checked via Xray only", "VLESS проверяется только через Xray").into()),
     };
-    finish(t, r)
+    finish(r)
 }
 
 /// Проверка всей цепочки: `127.0.0.1:порт` → Xray → прокси → интернет.
 pub fn via_port(port: u16) -> (Check, Option<String>) {
-    let t = Instant::now();
-    finish(t, via_http("127.0.0.1", port, "", ""))
+    finish(via_http("127.0.0.1", port, "", ""))
 }
 
 /// Проверить список прокси: `PARALLEL` рабочих потоков берут из общей очереди следующий, как только закончили
@@ -237,16 +246,19 @@ where
         |h: &How| match h {
             How::Direct(kind) => proxy(kind),
             How::Port(port) => via_port(*port),
+            How::TempXray(exe, kind) => crate::core::check_via_temp_xray(exe, kind),
         },
         done,
     );
 }
 
-/// Как проверять прокси в «Проверить все»: напрямую или через его порт (VLESS и HTTPS — только так).
+/// Как проверять прокси в «Проверить все»: напрямую; VLESS и HTTPS — через его рабочий порт, а без такого порта —
+/// через временный Xray (путь к xray.exe и сам прокси).
 #[derive(Clone, Debug)]
 pub enum How {
     Direct(Box<ProxyKind>),
     Port(u16),
+    TempXray(std::path::PathBuf, Box<ProxyKind>),
 }
 
 fn many_with<T, C, F>(items: Vec<(String, T)>, workers: usize, check: C, done: F)

@@ -253,6 +253,66 @@ pub fn exe_version(exe: &Path) -> Option<String> {
     text.split_whitespace().nth(1).map(str::to_string)
 }
 
+/// Проверка VLESS / HTTPS-прокси без рабочего порта: отдельный Xray только с этим прокси на свободном локальном
+/// порту, проверка через него как через порт, затем Xray закрывается. Рабочий Xray не трогается. Конфиг (в нём
+/// ключи) удаляется сразу, как Xray его прочитал; сам процесс — в Job Object, не переживёт приложение.
+pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate::model::Check, Option<String>) {
+    let fail = |e: String| (crate::model::Check { ok: false, at: clock()[..5].to_string(), ..Default::default() }, Some(e));
+    let port = match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) {
+        Ok(a) => a.port(),
+        Err(e) => return fail(tf!("no free local port: {e}", "нет свободного локального порта: {e}")),
+    };
+    let cfg = paths::run_dir().join(format!("check-{port}.json"));
+    let conf = serde_json::json!({
+        "log": { "loglevel": "none" },
+        "inbounds": [{ "tag": "check", "listen": "127.0.0.1", "port": port, "protocol": "http" }],
+        "outbounds": [xrayconf::proxy_outbound("proxy", kind)],
+    });
+    if let Err(e) = write_json(&cfg, &conf) {
+        return fail(e);
+    }
+    let spawned = Command::new(exe)
+        .args(["run", "-c"])
+        .arg(&cfg)
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&cfg);
+            return fail(tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"));
+        }
+    };
+    let _job = Job::new().and_then(|j| j.assign(&child).map(|_| j));
+    // Ждём, пока Xray откроет порт (обычно доли секунды), не дольше 5 с.
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let started = std::time::Instant::now();
+    let mut ready = false;
+    while started.elapsed() < std::time::Duration::from_secs(5) {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&cfg);
+    let r = if ready {
+        crate::check::via_port(port)
+    } else {
+        fail(t!("Xray for the check did not start (settings of this proxy?)", "Xray для проверки не запустился (настройки этого прокси?)").into())
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    r
+}
+
 /// Job Object с «убить всех при закрытии»: Xray не переживёт приложение, даже если оно упадёт.
 struct Job(windows::Win32::Foundation::HANDLE);
 
