@@ -150,9 +150,14 @@ pub enum ProxyKind {
 }
 
 impl ProxyKind {
-    /// Умеет ли UDP (игры, звонки). HTTP — нет: UDP через него блокируется, напрямую не уходит.
+    /// Пускать ли UDP (игры, звонки) через этот прокси. HTTP — нет (не умеет); SOCKS5 — если UDP не заблокирован
+    /// галочкой. Где нет — UDP блокируется сразу, напрямую не уходит.
     pub fn udp(&self) -> bool {
-        !matches!(self, ProxyKind::Http(_))
+        match self {
+            ProxyKind::Http(_) => false,
+            ProxyKind::Socks(s) => !s.block_udp,
+            ProxyKind::Vless(_) => true,
+        }
     }
 
     pub fn type_name(&self) -> &'static str {
@@ -246,6 +251,8 @@ pub struct ProxyServer {
     /// HTTPS-прокси (TLS до прокси).
     pub tls: bool,
     pub sni: String,
+    /// SOCKS5: не пускать UDP через этот прокси (сервер без UDP) — блок сразу, как у HTTP.
+    pub block_udp: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -415,9 +422,9 @@ impl Settings {
         }
     }
 
-    /// Есть ли HTTP-прокси под этим тегом (UDP через него не идёт — режем сразу).
-    pub fn is_http(&self, tag: &str) -> bool {
-        matches!(self.proxy(tag).map(|p| &p.kind), Some(ProxyKind::Http(_)))
+    /// Прокси под этим тегом без UDP: HTTP или SOCKS5 с «Блокировать UDP» (UDP через него — сразу в блок).
+    pub fn no_udp(&self, tag: &str) -> bool {
+        self.proxy(tag).is_some_and(|p| !p.kind.udp())
     }
 
     /// Нужен ли перехват (TUN) в текущем режиме.

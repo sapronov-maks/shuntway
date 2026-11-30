@@ -169,11 +169,11 @@ pub fn outbounds(s: &Settings) -> Vec<Value> {
     v
 }
 
-/// Правило; если выход — HTTP-прокси, перед ним то же для UDP → блок (UDP он не умеет: режем сразу, без
-/// ожидания и без засорения журнала; напрямую не уходит).
+/// Правило; если выход без UDP (HTTP-прокси или SOCKS5 с «Блокировать UDP»), перед ним то же для UDP → блок
+/// (режем сразу, без ожидания и без засорения журнала; напрямую не уходит).
 fn push(s: &Settings, r: &mut Vec<Value>, rule: Value) {
     let out = rule["outboundTag"].as_str().unwrap_or("").to_string();
-    if s.is_http(&out) {
+    if s.no_udp(&out) {
         let mut udp = rule.clone();
         udp["ruleTag"] = json!(format!("{} udp", rule["ruleTag"].as_str().unwrap_or("")));
         udp["network"] = json!("udp");
@@ -397,6 +397,24 @@ pub mod tests {
         // nls — SOCKS5: UDP не режется.
         assert!(!t.contains(&"rest udp".to_string()));
         assert_eq!(outbounds(&s).iter().filter(|o| o["protocol"] == "http" || o["protocol"] == "socks").count(), 502);
+    }
+
+    #[test]
+    fn socks_with_blocked_udp_gets_udp_block_rule() {
+        let mut s = sample();
+        s.mode = Mode::AllVpn;
+        if let Some(ProxyKind::Socks(x)) = s.proxy_mut("nls").map(|p| &mut p.kind) {
+            x.block_udp = true;
+        } else {
+            panic!("nls — не SOCKS5");
+        }
+        let r = rules(&s, &[]);
+        let t = tags(&r);
+        // Как у HTTP: UDP — сразу в блок, правилом перед основным; TCP идёт в прокси.
+        assert!(t.iter().position(|x| x == "rest udp") < t.iter().position(|x| x == "rest"));
+        assert_eq!(find(&r, "rest udp")["outboundTag"], BLOCK);
+        assert_eq!(find(&r, "rest udp")["network"], "udp");
+        assert_eq!(find(&r, "rest")["outboundTag"], "nls");
     }
 
     #[test]

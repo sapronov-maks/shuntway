@@ -18,6 +18,18 @@ slint::include_modules!();
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
 /// Тестовый режим (`--offscreen`): окно за пределами экрана, снимки по каналу — для проверки вида без помех.
 static OFFSCREEN: OnceLock<bool> = OnceLock::new();
+/// «Поддержать» (шапка, Настройки → Общие): страница на GitHub Pages, ветка `gh-pages`.
+const SUPPORT_URL: &str = "https://sapronov-maks.github.io/shuntway/support.html";
+/// Ссылка «GitHub» в нижней строке окна.
+const GITHUB_URL: &str = "https://github.com/sapronov-maks/shuntway";
+
+/// Ссылка — в браузере по умолчанию. Через explorer.exe: браузер открывается от имени пользователя,
+/// а не от администратора, как сама программа.
+fn open_in_browser(url: &str) {
+    if let Err(e) = std::process::Command::new("explorer.exe").arg(url).spawn() {
+        show_message(tf!("Failed to open the browser: {e}", "Не открылся браузер: {e}"), true);
+    }
+}
 /// Путь своего exe — запомнен при старте: обновление переименовывает запущенный exe, после этого
 /// `current_exe` может отдавать уже другое имя.
 static EXE: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -1206,10 +1218,10 @@ fn open_program_dialog(w: &AppWindow, edit: Option<usize>) {
     w.set_dialog(5);
 }
 
-/// Выход — HTTP(S)-прокси: напрямую или через «как порт N», ведущий в такой прокси (UDP через него не идёт).
-fn goes_via_http(t: &Target) -> bool {
+/// Выход без UDP (HTTP(S)-прокси или SOCKS5 с «Блокировать UDP»): напрямую или через «как порт N», ведущий в такой прокси.
+fn goes_without_udp(t: &Target) -> bool {
     let a = app();
-    a.s.is_http(&a.s.out_tag(t))
+    a.s.no_udp(&a.s.out_tag(t))
 }
 
 fn picker_program() -> Option<Program> {
@@ -1305,10 +1317,85 @@ fn open_proxy_edit(id: &str) {
                 w.set_pe_port(ss(s.port.to_string()));
                 w.set_pe_user(ss(&s.user));
                 w.set_pe_pass(ss(&s.pass));
+                w.set_pe_block_udp(s.block_udp);
             }
         }
         w.set_dialog(8);
     });
+}
+
+/// Прокси из вкладки «Вручную» окна «Добавить прокси»: (название, прокси) или понятная ошибка для окна.
+/// Тип: 0 HTTP, 1 HTTPS, 2 SOCKS5, 3 VLESS. VLESS — все параметры, которые уходят в Xray (`xrayconf::vless_outbound`).
+fn manual_proxy(w: &AppWindow) -> Result<(String, ProxyKind), String> {
+    let text = |s: SharedString| s.trim().to_string();
+    let address = text(w.get_ma_address());
+    if address.is_empty() || address.contains(char::is_whitespace) {
+        return Err(t!("Enter address: IP or domain", "Укажите адрес: IP или домен").into());
+    }
+    let port_text = text(w.get_ma_port());
+    let port = match port_text.parse::<u16>() {
+        Ok(n) if n > 0 => n,
+        _ => return Err(tf!("\"{port_text}\" is not a valid port (1–65535)", "«{port_text}» — не номер порта (1–65535)")),
+    };
+    let name = text(w.get_ma_name());
+    let ty = w.get_ma_type();
+    if ty < 3 {
+        let srv = ProxyServer {
+            address,
+            port,
+            user: text(w.get_ma_user()),
+            pass: w.get_ma_pass().to_string(),
+            tls: ty == 1,
+            sni: if ty == 1 { text(w.get_ma_sni()) } else { String::new() },
+            block_udp: ty == 2 && w.get_ma_block_udp(),
+        };
+        return Ok((name, if ty == 2 { ProxyKind::Socks(srv) } else { ProxyKind::Http(srv) }));
+    }
+    let id = text(w.get_ma_id());
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return Err(t!("Enter the user ID (UUID)", "Укажите ID пользователя (UUID)").into());
+    }
+    let security = ["reality", "tls", "none"][w.get_ma_security().clamp(0, 2) as usize];
+    let network = ["tcp", "xhttp", "ws", "grpc"][w.get_ma_network().clamp(0, 3) as usize];
+    let sni = text(w.get_ma_sni());
+    let public_key = text(w.get_ma_pbk());
+    if security == "reality" && (sni.is_empty() || public_key.is_empty()) {
+        return Err(t!("Reality needs SNI and the public key", "Для Reality нужны SNI и публичный ключ").into());
+    }
+    let vision = network == "tcp" && w.get_ma_vision();
+    if vision && security == "none" {
+        return Err(t!("Vision works only with Reality or TLS", "Vision работает только с Reality или TLS").into());
+    }
+    let extra_text = text(w.get_ma_extra());
+    let extra = if network == "xhttp" && !extra_text.is_empty() {
+        match serde_json::from_str::<serde_json::Value>(&extra_text) {
+            Ok(v) if v.is_object() => v,
+            _ => return Err(t!("XHTTP extra must be a JSON object: {…}", "extra для XHTTP — объект JSON: {…}").into()),
+        }
+    } else {
+        serde_json::Value::Null
+    };
+    let v = Vless {
+        address,
+        port,
+        id,
+        flow: if vision { "xtls-rprx-vision".into() } else { String::new() },
+        network: network.into(),
+        security: security.into(),
+        sni: if security == "none" { String::new() } else { sni },
+        fingerprint: if security == "none" { String::new() } else { text(w.get_ma_fp()) },
+        public_key: if security == "reality" { public_key } else { String::new() },
+        short_id: if security == "reality" { text(w.get_ma_sid()) } else { String::new() },
+        spider_x: if security == "reality" { text(w.get_ma_spx()) } else { String::new() },
+        path: if network == "tcp" { String::new() } else { text(w.get_ma_path()) },
+        host: if matches!(network, "xhttp" | "ws") { text(w.get_ma_host()) } else { String::new() },
+        mode: if network == "xhttp" { ["auto", "packet-up", "stream-up", "stream-one"][w.get_ma_xmode().clamp(0, 3) as usize].into() } else { String::new() },
+        alpn: if security == "tls" { text(w.get_ma_alpn()) } else { String::new() },
+        // Mux — только для TCP без Vision (с Vision сервер ждёт flow).
+        mux: network == "tcp" && !vision && w.get_ma_mux(),
+        extra,
+    };
+    Ok((name, ProxyKind::Vless(v)))
 }
 
 /// Сводка VLESS и переключатели под его транспорт. `own` — это сам прокси (берутся и его Mux, и режим XHTTP).
@@ -1495,7 +1582,43 @@ fn build_window() -> AppWindow {
         with_win(|w| {
             w.set_paste_text(ss(""));
             w.set_paste_error(ss(""));
+            // Вкладка «Вручную» — каждый раз с чистыми полями.
+            w.set_ma_type(0);
+            for f in [AppWindow::set_ma_name, AppWindow::set_ma_address, AppWindow::set_ma_port, AppWindow::set_ma_user, AppWindow::set_ma_pass, AppWindow::set_ma_sni, AppWindow::set_ma_id, AppWindow::set_ma_pbk, AppWindow::set_ma_sid, AppWindow::set_ma_spx, AppWindow::set_ma_path, AppWindow::set_ma_host, AppWindow::set_ma_alpn, AppWindow::set_ma_extra, AppWindow::set_ma_error] {
+                f(w, ss(""));
+            }
+            w.set_ma_fp(ss("chrome"));
+            w.set_ma_block_udp(false);
+            w.set_ma_security(0);
+            w.set_ma_network(0);
+            w.set_ma_vision(true);
+            w.set_ma_mux(false);
+            w.set_ma_xmode(0);
             w.set_dialog(1);
+        });
+    });
+    w.on_manual_ok(|| {
+        let Ctx::Paste(gid) = ctx() else { return };
+        let r = win_get(|w| Some(manual_proxy(w))).unwrap_or_else(|| Err(String::new()));
+        let (name, kind) = match r {
+            Ok(x) => x,
+            Err(e) => {
+                with_win(|w| w.set_ma_error(ss(e)));
+                return;
+            }
+        };
+        std::thread::spawn(move || {
+            let r = app().add_proxy(&gid, &name, kind);
+            let _ = slint::invoke_from_event_loop(move || {
+                match r {
+                    Ok(m) => {
+                        close_dialog();
+                        show_message(m, false);
+                    }
+                    Err(e) => with_win(|w| w.set_ma_error(ss(e))),
+                }
+                refresh();
+            });
         });
     });
     w.on_paste_ok(|| {
@@ -1582,10 +1705,10 @@ fn build_window() -> AppWindow {
         let (name, vals) = win_get(|w| {
             (
                 w.get_pe_name().to_string(),
-                (w.get_pe_type(), w.get_pe_address().trim().to_string(), w.get_pe_port().trim().to_string(), w.get_pe_user().to_string(), w.get_pe_pass().to_string(), w.get_pe_link().trim().to_string(), w.get_pe_mux(), w.get_pe_xmode()),
+                (w.get_pe_type(), w.get_pe_address().trim().to_string(), w.get_pe_port().trim().to_string(), w.get_pe_user().to_string(), w.get_pe_pass().to_string(), w.get_pe_link().trim().to_string(), w.get_pe_mux(), w.get_pe_xmode(), w.get_pe_block_udp()),
             )
         });
-        let (ty, address, port, user, pass, link_text, mux, xmode) = vals;
+        let (ty, address, port, user, pass, link_text, mux, xmode, block_udp) = vals;
         let kind = match cur {
             ProxyKind::Vless(old) => {
                 if !link_text.is_empty() && link.is_none() {
@@ -1613,9 +1736,9 @@ fn build_window() -> AppWindow {
                     return;
                 }
                 // Имя сервера для TLS (sni) в окне не правится — остаётся прежним.
-                let srv = ProxyServer { address, port, user: user.trim().to_string(), pass, tls: ty == 1, sni: old.sni };
+                let srv = ProxyServer { address, port, user: user.trim().to_string(), pass, tls: ty == 1, sni: old.sni, block_udp: false };
                 if ty == 2 {
-                    ProxyKind::Socks(ProxyServer { tls: false, ..srv })
+                    ProxyKind::Socks(ProxyServer { tls: false, block_udp, ..srv })
                 } else {
                     ProxyKind::Http(srv)
                 }
@@ -1867,8 +1990,8 @@ fn build_window() -> AppWindow {
                 return;
             }
             let warn = parse_target(&key)
-                .filter(goes_via_http)
-                .map(|_| t!("HTTP proxy: voice and UDP in games will not work via it", "HTTP-прокси: голос и UDP в играх через него не пройдут"))
+                .filter(goes_without_udp)
+                .map(|_| t!("No UDP via this exit (HTTP proxy or UDP blocked): voice and UDP in games will not work", "UDP через этот выход не идёт (HTTP-прокси или UDP заблокирован): голос и UDP в играх не пройдут"))
                 .unwrap_or("");
             with_win(|w| w.set_prog_warning(ss(warn)));
         });
@@ -1884,14 +2007,14 @@ fn build_window() -> AppWindow {
             show_message(t!("Select an app", "Выберите программу").into(), true);
             return;
         };
-        let http = goes_via_http(&target);
+        let no_udp = goes_without_udp(&target);
         p.target = target;
         act_dialog(move |a| {
             let r = match edit {
                 Some(i) => a.update_program(i, p).map(|_| t!("App saved", "Программа сохранена").to_string()),
                 None => a.add_program(p),
             }?;
-            Ok(if http { tf!("{r}. HTTP proxy: voice and UDP in games will not work", "{r}. HTTP-прокси: голос и UDP в играх не пройдут") } else { r })
+            Ok(if no_udp { tf!("{r}. No UDP via this exit: voice and UDP in games will not work", "{r}. UDP через этот выход не идёт: голос и UDP в играх не пройдут") } else { r })
         });
     });
 
@@ -2039,6 +2162,8 @@ fn build_window() -> AppWindow {
         refresh();
     });
     w.on_check_updates(check_updates);
+    w.on_open_support(|| open_in_browser(SUPPORT_URL));
+    w.on_open_github(|| open_in_browser(GITHUB_URL));
     w.on_xray_rollback(|| {
         act(|a| {
             let prev = updater::installed().into_iter().find(|v| Some(v) != a.s.core_version.as_ref()).ok_or(t!("no previous version", "нет прежней версии"))?;

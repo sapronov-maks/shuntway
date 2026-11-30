@@ -360,6 +360,69 @@ component Field inherits Rectangle {
     }
 }
 
+// Поле с подписью сверху.
+component LabeledField inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    in-out property <string> text;
+    spacing: 6px;
+    Text { text: root.label; font-size: 12px; color: P.dim; }
+    Field { hint: root.hint; text <=> root.text; }
+}
+
+// Переключатель из нескольких вариантов (сегменты); выбранный — `selected`.
+component Segmented inherits Rectangle {
+    in property <[string]> items;
+    in-out property <int> selected;
+    height: 30px;
+    width: seg-row.preferred-width + 2px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: P.border;
+    clip: true;
+
+    seg-row := HorizontalLayout {
+        for t[i] in root.items: HorizontalLayout {
+            if i > 0: Rectangle { width: 1px; background: P.border; }
+            Rectangle {
+                width: seg-lbl.preferred-width + 20px;
+                horizontal-stretch: 0;
+                background: root.selected == i ? P.seg-active : (seg-ta.has-hover ? #23262b : transparent);
+                seg-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => { root.selected = i; }
+                }
+                seg-lbl := Text {
+                    text: t;
+                    font-size: 12px;
+                    color: root.selected == i ? P.text : P.muted;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+// Выключатель с названием и пояснением под ним.
+component ToggleRow inherits VerticalLayout {
+    in property <string> label;
+    in property <string> note;
+    in-out property <bool> checked;
+    spacing: 6px;
+    HorizontalLayout {
+        spacing: 10px;
+        alignment: start;
+        ToggleSwitch {
+            checked: root.checked;
+            toggled => { root.checked = !root.checked; }
+        }
+        Text { text: root.label; font-size: 13px; color: P.text; vertical-alignment: center; }
+    }
+    if root.note != "": Text { text: root.note; font-size: 12px; color: P.dim; wrap: word-wrap; }
+}
+
 // ── Общий список «через» для диалогов 2, 4, 5, 6 ─────────────────────────────
 
 component TargetPicker inherits VerticalLayout {
@@ -564,6 +627,8 @@ export component AppWindow inherits Window {
     callback set-language(int);
     callback set-start-mode(int);
     callback check-updates();
+    callback open-support();
+    callback open-github();
     callback xray-rollback();
     callback export-settings();
     callback import-settings();
@@ -580,6 +645,34 @@ export component AppWindow inherits Window {
     in-out property <string> paste-text;
     in-out property <int> paste-type;
     in property <string> paste-error;
+    // Окно «Добавить прокси»: 0 — ссылкой или списком, 1 — вручную.
+    in-out property <int> paste-tab;
+    // Вкладка «Вручную». Тип: 0 HTTP, 1 HTTPS, 2 SOCKS5, 3 VLESS.
+    in-out property <int> ma-type;
+    in-out property <string> ma-name;
+    in-out property <string> ma-address;
+    in-out property <string> ma-port;
+    in-out property <string> ma-user;
+    in-out property <string> ma-pass;
+    in-out property <string> ma-sni;
+    in-out property <bool> ma-block-udp;
+    // VLESS. Защита: 0 Reality, 1 TLS, 2 нет. Транспорт: 0 TCP, 1 XHTTP, 2 WS, 3 gRPC.
+    in-out property <string> ma-id;
+    in-out property <int> ma-security;
+    in-out property <string> ma-fp;
+    in-out property <string> ma-pbk;
+    in-out property <string> ma-sid;
+    in-out property <string> ma-spx;
+    in-out property <string> ma-alpn;
+    in-out property <int> ma-network;
+    in-out property <bool> ma-vision;
+    in-out property <bool> ma-mux;
+    in-out property <string> ma-path;
+    in-out property <string> ma-host;
+    in-out property <int> ma-xmode;
+    in-out property <string> ma-extra;
+    in property <string> ma-error;
+    callback manual-ok();
     callback paste-ok();
 
     // 2 Порт
@@ -609,6 +702,7 @@ export component AppWindow inherits Window {
     in-out property <string> pe-port;
     in-out property <string> pe-user;
     in-out property <string> pe-pass;
+    in-out property <bool> pe-block-udp;
     // VLESS: что сейчас (или что даст новая ссылка), новая ссылка, настройки клиента
     in property <string> pe-summary;
     in-out property <string> pe-link;
@@ -841,10 +935,48 @@ export component AppWindow inherits Window {
 
                 Rectangle { horizontal-stretch: 1; }
 
-                // Справа: кнопка режима + Включено/Выключено
+                // Справа: «Поддержать» + кнопка режима + Включено/Выключено
                 HorizontalLayout {
                     spacing: 8px;
                     alignment: end;
+
+                    // «Поддержать» — без заливки, тонкая рамка; страница в браузере по умолчанию.
+                    Rectangle {
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        width: sup-row.preferred-width;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: sup-ta.has-hover ? #6a4a5a : P.border;
+                        background: sup-ta.has-hover ? #221c20 : transparent;
+
+                        sup-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.open-support(); }
+                        }
+
+                        sup-row := HorizontalLayout {
+                            padding-left: 11px;
+                            padding-right: 13px;
+                            spacing: 6px;
+
+                            SvgIcon {
+                                d: "M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z";
+                                ink: sup-ta.has-hover ? #f08aa0 : #d77a8e;
+                                stroke-w: 2;
+                                width: 14px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: @tr("Support");
+                                font-size: 13px;
+                                color: sup-ta.has-hover ? P.text : P.muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
 
                     mode-btn := Rectangle {
                         height: 32px;
@@ -1079,7 +1211,7 @@ export component AppWindow inherits Window {
                             overflow: elide;
                         }
                         AppButton {
-                            text: @tr("Paste list");
+                            text: @tr("+ Add proxy");
                             clicked => { root.open-paste(); }
                         }
                         AppButton {
@@ -1204,7 +1336,7 @@ export component AppWindow inherits Window {
                                 Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
                                 Text {
                                     x: 12px;
-                                    text: @tr("No proxies");
+                                    text: @tr("No proxies — click \"+ Add proxy\": paste a link or fill in the fields");
                                     font-size: 13px;
                                     color: P.dim;
                                     vertical-alignment: center;
@@ -2573,6 +2705,50 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
+
+                            // Секция ПОДДЕРЖАТЬ ПРОЕКТ — страница в браузере (через explorer.exe, не от администратора)
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: P.line;
+                                border-radius: 8px;
+
+                                VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: @tr("SUPPORT THE PROJECT");
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.8px;
+                                        color: P.dim;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: @tr("Shuntway is free, with no ads and no telemetry. If it is useful to you, you can support its development by card or with cryptocurrency.");
+                                            font-size: 12.5px;
+                                            color: P.text;
+                                            wrap: word-wrap;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        AppButton {
+                                            text: @tr("Support…");
+                                            primary: true;
+                                            btn-height: 32px;
+                                            y: (parent.height - self.height) / 2;
+                                            clicked => { root.open-support(); }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -2664,6 +2840,38 @@ export component AppWindow inherits Window {
             }
         }
 
+        // ── Нижняя строка: версия и автор, справа — ссылка на репозиторий
+        Rectangle {
+            height: 26px;
+            background: P.bg;
+            Rectangle { height: 1px; y: 0px; background: P.line; }
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+
+                Text {
+                    text: "Shuntway " + root.app-version + " · © 2026 Sapronov-Maks";
+                    font-size: 11.5px;
+                    color: P.dim;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+
+                gh-lbl := Text {
+                    text: "GitHub";
+                    font-size: 11.5px;
+                    color: gh-ta.has-hover ? P.accent-hover : P.dim;
+                    vertical-alignment: center;
+
+                    gh-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.open-github(); }
+                    }
+                }
+            }
+        }
     }
 
     // ── Всплывающая плашка: сообщение (или подсказка при наведении) — поверх, разметку не сдвигает.
@@ -2671,7 +2879,7 @@ export component AppWindow inherits Window {
         width: min(toast-txt.preferred-width + 32px, root.width - 40px);
         height: toast-txt.preferred-height + 18px;
         x: (root.width - self.width) / 2;
-        y: root.height - self.height - 18px;
+        y: root.height - self.height - 18px - 26px;
         border-radius: 8px;
         border-width: 1px;
         border-color: root.message == "" ? P.border : (root.message-bad ? #6a4028 : #27543c);
@@ -2698,9 +2906,9 @@ export component AppWindow inherits Window {
             clicked => { root.close-dialog(); }
         }
 
-        // ── Диалог 1: Вставить список
+        // ── Диалог 1: Добавить прокси — ссылкой или списком / вручную
         if root.dialog == 1: Rectangle {
-            width: 500px;
+            width: 580px;
             height: min(d1-col.preferred-height, parent.height - 32px);
             border-radius: 10px;
             border-width: 1px;
@@ -2714,77 +2922,209 @@ export component AppWindow inherits Window {
                 spacing: 14px;
 
                 Text {
-                    text: @tr("Paste list");
+                    text: @tr("Add proxy");
                     font-size: 16px;
                     font-weight: 600;
                     color: P.text;
                 }
 
-                TextEdit {
-                    height: 180px;
-                    font-size: 13px;
-                    text <=> root.paste-text;
+                HorizontalLayout {
+                    alignment: start;
+                    Segmented { items: [@tr("Link or list"), @tr("Manually")]; selected <=> root.paste-tab; }
                 }
 
-                HorizontalLayout {
-                    spacing: 10px;
+                // ── Ссылкой или списком
+                if root.paste-tab == 0: VerticalLayout {
+                    spacing: 14px;
+
                     Text {
-                        text: @tr("Type without prefix");
+                        text: @tr("One or more links, one per line. #Name at the end of a link sets its name.");
                         font-size: 12px;
                         color: P.dim;
-                        vertical-alignment: center;
+                        wrap: word-wrap;
                     }
-                    Rectangle { horizontal-stretch: 1; }
+
                     Rectangle {
-                        height: 30px;
-                        width: pt-row.preferred-width + 2px;
-                        horizontal-stretch: 0;
-                        border-radius: 6px;
-                        border-width: 1px;
-                        border-color: P.border;
-                        clip: true;
+                        height: 180px;
+                        TextEdit {
+                            width: 100%;
+                            height: 100%;
+                            font-size: 13px;
+                            text <=> root.paste-text;
+                        }
+                        // Примеры — серым, пока поле пустое (клик проходит в поле).
+                        if root.paste-text == "": Text {
+                            x: 13px;
+                            y: 11px;
+                            text: "socks5://user:pass@203.0.113.10:1080#Name\nhttp://203.0.113.20:8080\nhttps://user:pass@proxy.example.org:443\nvless://…\n203.0.113.30:3128:user:pass";
+                            font-size: 13px;
+                            color: P.dim2;
+                        }
+                    }
 
-                        pt-row := HorizontalLayout {
-                            for pt[i] in [@tr("Not set"), "HTTP", "SOCKS5"]: HorizontalLayout {
-                                if i > 0: Rectangle { width: 1px; background: P.border; }
-                                Rectangle {
-                                    width: ptl.preferred-width + 20px;
-                                    horizontal-stretch: 0;
-                                    background: root.paste-type == i
-                                        ? P.seg-active
-                                        : (pt-ta.has-hover ? #23262b : transparent);
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: @tr("Lines without http:// or socks5:// are");
+                            font-size: 12px;
+                            color: P.dim;
+                            vertical-alignment: center;
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Segmented { items: [@tr("Not set"), "HTTP", "SOCKS5"]; selected <=> root.paste-type; }
+                    }
 
-                                    pt-ta := TouchArea {
-                                        mouse-cursor: pointer;
-                                        clicked => { root.paste-type = i; }
-                                    }
+                    if root.paste-error != "": Text {
+                        text: root.paste-error;
+                        font-size: 12px;
+                        color: P.warn-text;
+                        wrap: word-wrap;
+                    }
 
-                                    ptl := Text {
-                                        text: pt;
-                                        font-size: 12px;
-                                        color: root.paste-type == i ? P.text : P.muted;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                        AppButton { text: @tr("Add"); primary: true; clicked => { root.paste-ok(); } }
+                    }
+                }
+
+                // ── Вручную: поля по типу; VLESS — все параметры
+                if root.paste-tab == 1: VerticalLayout {
+                    spacing: 14px;
+
+                    ScrollView {
+                        height: min(ma-form.preferred-height, root.height - 250px);
+
+                        ma-form := VerticalLayout {
+                            padding-right: 12px;
+                            spacing: 12px;
+
+                            HorizontalLayout {
+                                alignment: start;
+                                Segmented { items: ["HTTP", "HTTPS", "SOCKS5", "VLESS"]; selected <=> root.ma-type; }
+                            }
+
+                            LabeledField { label: @tr("Name"); hint: @tr("empty — address"); text <=> root.ma-name; }
+
+                            HorizontalLayout {
+                                spacing: 10px;
+                                LabeledField { label: @tr("Address"); hint: @tr("IP or domain"); text <=> root.ma-address; }
+                                LabeledField { width: 110px; label: @tr("Port"); hint: root.ma-type == 3 ? "443" : "8080"; text <=> root.ma-port; }
+                            }
+
+                            if root.ma-type < 3: HorizontalLayout {
+                                spacing: 10px;
+                                LabeledField { label: @tr("Username"); hint: @tr("none"); text <=> root.ma-user; }
+                                LabeledField { label: @tr("Password"); hint: @tr("none"); text <=> root.ma-pass; }
+                            }
+
+                            if root.ma-type == 1: LabeledField {
+                                label: @tr("Server name for TLS (SNI)");
+                                hint: @tr("empty — address");
+                                text <=> root.ma-sni;
+                            }
+
+                            if root.ma-type == 2: ToggleRow {
+                                label: @tr("Block UDP");
+                                note: @tr("For servers without UDP: games, calls and QUIC are blocked at once (as with HTTP proxies) instead of waiting; UDP does not go direct.");
+                                checked <=> root.ma-block-udp;
+                            }
+
+                            if root.ma-type == 3: VerticalLayout {
+                                spacing: 12px;
+
+                                LabeledField { label: @tr("User ID (UUID)"); hint: "11111111-2222-3333-4444-555555555555"; text <=> root.ma-id; }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: @tr("Security"); font-size: 12px; color: P.dim; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Segmented { items: ["Reality", "TLS", @tr("None")]; selected <=> root.ma-security; }
                                     }
                                 }
+
+                                if root.ma-security != 2: HorizontalLayout {
+                                    spacing: 10px;
+                                    LabeledField {
+                                        label: "SNI";
+                                        hint: root.ma-security == 0 ? "www.example.org" : @tr("empty — address");
+                                        text <=> root.ma-sni;
+                                    }
+                                    LabeledField { width: 150px; label: @tr("Fingerprint"); hint: "chrome"; text <=> root.ma-fp; }
+                                }
+
+                                if root.ma-security == 0: HorizontalLayout {
+                                    spacing: 10px;
+                                    LabeledField { label: @tr("Public key (pbk)"); hint: @tr("from the server"); text <=> root.ma-pbk; }
+                                    LabeledField { width: 150px; label: "Short ID (sid)"; hint: @tr("none"); text <=> root.ma-sid; }
+                                }
+
+                                if root.ma-security == 0: LabeledField { label: "SpiderX (spx)"; hint: @tr("none"); text <=> root.ma-spx; }
+
+                                if root.ma-security == 1: LabeledField { label: "ALPN"; hint: @tr("none — e.g. h2,http/1.1"); text <=> root.ma-alpn; }
+
+                                VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: @tr("Transport"); font-size: 12px; color: P.dim; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Segmented { items: ["TCP", "XHTTP", "WS", "gRPC"]; selected <=> root.ma-network; }
+                                    }
+                                }
+
+                                if root.ma-network == 0: ToggleRow {
+                                    label: "Vision (xtls-rprx-vision)";
+                                    note: @tr("Turn on if the link or server settings have flow=xtls-rprx-vision.");
+                                    checked <=> root.ma-vision;
+                                }
+
+                                if root.ma-network == 0 && !root.ma-vision: ToggleRow {
+                                    label: "Mux";
+                                    note: @tr("Multiple connections inside one — sites open faster.");
+                                    checked <=> root.ma-mux;
+                                }
+
+                                if root.ma-network == 1 || root.ma-network == 2: HorizontalLayout {
+                                    spacing: 10px;
+                                    LabeledField { label: @tr("Path"); hint: "/"; text <=> root.ma-path; }
+                                    LabeledField { label: "Host"; hint: @tr("none"); text <=> root.ma-host; }
+                                }
+
+                                if root.ma-network == 1: VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: @tr("XHTTP mode"); font-size: 12px; color: P.dim; }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        Segmented { items: ["auto", "packet-up", "stream-up", "stream-one"]; selected <=> root.ma-xmode; }
+                                    }
+                                }
+
+                                if root.ma-network == 1: LabeledField {
+                                    label: @tr("Extra XHTTP settings (extra, JSON)");
+                                    hint: @tr("none — e.g.") + " {\"xmux\": {\"maxConnections\": 2}}";
+                                    text <=> root.ma-extra;
+                                }
+
+                                if root.ma-network == 3: LabeledField { label: @tr("Service name (serviceName)"); hint: @tr("none"); text <=> root.ma-path; }
                             }
                         }
                     }
-                }
 
-                if root.paste-error != "": Text {
-                    text: root.paste-error;
-                    font-size: 12px;
-                    color: P.warn-text;
-                    wrap: word-wrap;
-                }
+                    if root.ma-error != "": Text {
+                        text: root.ma-error;
+                        font-size: 12px;
+                        color: P.warn-text;
+                        wrap: word-wrap;
+                    }
 
-                HorizontalLayout {
-                    spacing: 8px;
-                    alignment: end;
-
-                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
-                    AppButton { text: @tr("Add"); primary: true; clicked => { root.paste-ok(); } }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: end;
+                        AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                        AppButton { text: @tr("Add"); primary: true; clicked => { root.manual-ok(); } }
+                    }
                 }
             }
         }
@@ -3523,6 +3863,12 @@ export component AppWindow inherits Window {
                             Text { text: @tr("Password"); font-size: 12px; color: P.dim; }
                             Field { hint: @tr("none"); text <=> root.pe-pass; }
                         }
+                    }
+
+                    if root.pe-type == 2: ToggleRow {
+                        label: @tr("Block UDP");
+                        note: @tr("For servers without UDP: games, calls and QUIC are blocked at once (as with HTTP proxies) instead of waiting; UDP does not go direct.");
+                        checked <=> root.pe-block-udp;
                     }
                 }
 

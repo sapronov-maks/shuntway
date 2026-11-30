@@ -107,8 +107,11 @@ msgstr "Новая группа"
 
 #: ui/app.slint:1068
 #: ui/app.slint:2671
-msgid "Paste list"
-msgstr "Вставить список"
+msgid "+ Add proxy"
+msgstr "+ Добавить прокси"
+
+msgid "Add proxy"
+msgstr "Добавить прокси"
 
 #: ui/app.slint:1072
 msgid "Check all"
@@ -162,8 +165,8 @@ msgid "Port"
 msgstr "Порт"
 
 #: ui/app.slint:1193
-msgid "No proxies"
-msgstr "Нет прокси"
+msgid "No proxies — click \"+ Add proxy\": paste a link or fill in the fields"
+msgstr "Нет прокси — нажмите «+ Добавить прокси»: вставьте ссылку или заполните поля"
 
 #: ui/app.slint:1220
 msgid "Turn on"
@@ -359,6 +362,18 @@ msgstr "В интернет только через Xray"
 msgid "Attention!"
 msgstr "Внимание!"
 
+msgid "SUPPORT THE PROJECT"
+msgstr "ПОДДЕРЖАТЬ ПРОЕКТ"
+
+msgid "Shuntway is free, with no ads and no telemetry. If it is useful to you, you can support its development by card or with cryptocurrency."
+msgstr "Shuntway бесплатная, без рекламы и телеметрии. Если она вам пригодилась, можно поддержать её развитие картой или криптовалютой."
+
+msgid "Support…"
+msgstr "Поддержать…"
+
+msgid "Support"
+msgstr "Поддержать"
+
 msgid "While protection is on, only Xray can reach the internet. If Xray crashes, the app is switched off or closed, there is no internet at all until you turn protection off here. The local network keeps working."
 msgstr "Пока защита включена, в интернет выходит только Xray. Если Xray упадёт, приложение выключат или закроют — интернета не будет совсем, пока не выключить защиту здесь. Локальная сеть работает."
 
@@ -394,8 +409,8 @@ msgid "Log is empty"
 msgstr "Журнал пуст"
 
 #: ui/app.slint:2686
-msgid "Type without prefix"
-msgstr "Тип без префикса"
+msgid "Lines without http:// or socks5:// are"
+msgstr "Строки без http:// или socks5:// считать"
 
 #: ui/app.slint:2702
 msgid "Not set"
@@ -560,3 +575,60 @@ msgstr "Проверить обновления"
 
 msgid "Roll back Xray to {}"
 msgstr "Откатить Xray на {}"
+
+msgid "Link or list"
+msgstr "Ссылкой или списком"
+
+msgid "Manually"
+msgstr "Вручную"
+
+msgid "One or more links, one per line. #Name at the end of a link sets its name."
+msgstr "Одна или несколько ссылок, по одной в строке. #Название в конце ссылки — её название."
+
+msgid "Server name for TLS (SNI)"
+msgstr "Имя сервера для TLS (SNI)"
+
+msgid "Block UDP"
+msgstr "Блокировать UDP"
+
+msgid "For servers without UDP: games, calls and QUIC are blocked at once (as with HTTP proxies) instead of waiting; UDP does not go direct."
+msgstr "Для серверов без UDP: игры, звонки и QUIC блокируются сразу (как у HTTP-прокси), без ожидания; напрямую UDP не уходит."
+
+msgid "User ID (UUID)"
+msgstr "ID пользователя (UUID)"
+
+msgid "Security"
+msgstr "Защита"
+
+msgid "None"
+msgstr "Нет"
+
+msgid "Fingerprint"
+msgstr "Отпечаток (fp)"
+
+msgid "Public key (pbk)"
+msgstr "Публичный ключ (pbk)"
+
+msgid "from the server"
+msgstr "с сервера"
+
+msgid "none — e.g. h2,http/1.1"
+msgstr "нет — например, h2,http/1.1"
+
+msgid "Transport"
+msgstr "Транспорт"
+
+msgid "Turn on if the link or server settings have flow=xtls-rprx-vision."
+msgstr "Включите, если в ссылке или настройках сервера есть flow=xtls-rprx-vision."
+
+msgid "Path"
+msgstr "Путь"
+
+msgid "Extra XHTTP settings (extra, JSON)"
+msgstr "Доп. настройки XHTTP (extra, JSON)"
+
+msgid "none — e.g."
+msgstr "нет — например:"
+
+msgid "Service name (serviceName)"
+msgstr "Имя сервиса (serviceName)"

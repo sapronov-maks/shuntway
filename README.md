@@ -28,9 +28,11 @@ Settings → General.
   | All except exclusions | the whole computer through the VPN exit; ports, apps and sites by their rules |
   | All via VPN | the whole computer and all ports through the VPN exit, no rules |
 
-- **Exits**: groups of proxies, pasted as a list (`http://…`, `https://…`, `socks5://…`, `vless://…`,
-  `ip:port:login:password`). Check them with a button: latency, exit IP and country. VLESS supports Reality,
-  TCP with Vision or Mux, and XHTTP (including the `extra` parameter from the link).
+- **Exits**: groups of proxies. **+ Add proxy**: paste links, one or many (`http://…`, `https://…`, `socks5://…`,
+  `vless://…`, `ip:port:login:password`), or fill in the fields on the **Manually** tab (for VLESS — every
+  parameter). Check them with a button: latency, exit IP and country. VLESS supports Reality or TLS, TCP with
+  Vision or Mux, XHTTP (including `extra`), WebSocket and gRPC. A SOCKS5 proxy can have **Block UDP** for servers
+  without UDP: as with HTTP proxies, UDP is blocked at once and never goes direct.
 - **Leak protection** (optional, off by default). While it is on, only Xray can reach the internet. If Xray stops,
   the app is turned off or closed, there is no internet. The local network keeps working. It uses Windows
   Filtering Platform filters and never changes the Windows firewall rules.
@@ -57,7 +59,8 @@ Screenshots use example addresses (203.0.113.x, 198.51.100.x).
    SmartScreen may warn you: click "More info" → "Run anyway".
 4. On first start Shuntway downloads Xray from its GitHub releases. If that fails (no internet), use
    **Settings → General → Check for updates** later.
-5. **Exits** → a group → **Paste list**: proxy links, one per line. `#Name` at the end of a link sets its name.
+5. **Exits** → a group → **+ Add proxy**: proxy links, one per line (`#Name` at the end of a link sets its
+   name), or the **Manually** tab.
 6. **Settings → Ports → + Port**: a port number and a proxy for it.
 7. Optional: in **Settings → General**, turn on "Start at Windows sign-in" and set "On startup" to "Turn on immediately".
 8. Turn it on with the **On / Off** switch at the top right.

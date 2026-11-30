@@ -476,6 +476,23 @@ impl App {
         Ok((added, updated, errors))
     }
 
+    /// Добавить один прокси, введённый вручную. Тот же прокси (тип, адрес, порт, логин) уже в группе — ошибка,
+    /// без молчаливой замены: поменять его — «Изменить…».
+    pub fn add_proxy(&mut self, group_id: &str, name: &str, kind: ProxyKind) -> Result<String, String> {
+        let mut next = self.s.clone();
+        let group = next.groups.iter().find(|g| g.id == group_id).ok_or(t!("group not found", "группа не найдена"))?;
+        if let Some(p) = group.proxies.iter().find(|p| p.kind == kind || same_login(&p.kind, &kind)) {
+            let label = if p.name.is_empty() { p.kind.endpoint() } else { p.name.clone() };
+            return Err(tf!("Already in the group: {label} — to change it, use \"Edit…\"", "Уже есть в группе: {label} — изменить его можно через «Изменить…»"));
+        }
+        let id = next.new_id(&kind.endpoint());
+        let label = if name.trim().is_empty() { kind.endpoint() } else { name.trim().to_string() };
+        next.groups.iter_mut().find(|g| g.id == group_id).unwrap().proxies.push(Proxy { id, name: name.trim().to_string(), kind, check: None });
+        self.commit(next)?;
+        self.log.push(tf!("proxy added: {label}", "добавлен прокси: {label}"));
+        Ok(tf!("Proxy added: {label}", "Добавлен прокси: {label}"))
+    }
+
     /// Изменить прокси на месте (id сохраняется — порты и правила не сбиваются).
     pub fn update_proxy(&mut self, id: &str, name: &str, kind: ProxyKind) -> Result<(), String> {
         let mut next = self.s.clone();
