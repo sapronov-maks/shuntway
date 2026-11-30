@@ -82,6 +82,12 @@ cargo build --release
 Строки интерфейса написаны по-английски: в `ui/app.slint` (`@tr(...)`) и в коде на Rust (макросы `t!` / `tf!`,
 `src/i18n.rs`). Русский перевод окна — `translations/ru/LC_MESSAGES/shuntway.po`, он зашивается в exe.
 
+## Поддержать проект
+
+Shuntway бесплатная, без рекламы и телеметрии. Если она вам пригодилась, можно
+[поддержать проект](https://sapronov-maks.github.io/shuntway/support.html): картой (CloudTips, Boosty) или
+криптовалютой.
+
 ## Лицензия
 
 [GPL-3.0](LICENSE). Shuntway сделан на [Slint](https://slint.dev) (GPL-3.0) и запускает

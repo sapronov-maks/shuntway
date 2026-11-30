@@ -84,6 +84,12 @@ Interface strings are written in English in `ui/app.slint` (`@tr(...)`) and in t
 macros, `src/i18n.rs`). The Russian translation of the window is in `translations/ru/LC_MESSAGES/shuntway.po`
 and is built into the exe.
 
+## Support the project
+
+Shuntway is free, with no ads and no telemetry. If it is useful to you, you can
+[support the project](https://sapronov-maks.github.io/shuntway/support.html): by card (CloudTips, Boosty) or
+with cryptocurrency.
+
 ## License
 
 [GPL-3.0](LICENSE). Shuntway is built with [Slint](https://slint.dev) (GPL-3.0) and runs
