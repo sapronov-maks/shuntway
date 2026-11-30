@@ -1,0 +1,3629 @@
+import { LineEdit, ListView, Palette, ScrollView, TextEdit } from "std-widgets.slint";
+
+// ── Структуры контракта (docs/UI-CONTRACT.md) ────────────────────────────────
+
+export struct GroupRow {
+    id: string,
+    name: string,
+    count: int,
+}
+
+export struct ProxyRow {
+    id: string,
+    addr: string,
+    exit-ip: string,
+    type: string,
+    country: string,
+    ping: string,
+    state: int,        // 0 не проверен, 1 отвечает, 2 не отвечает
+    port: string,
+    port-state: int,   // 0 нет порта, 1 работает, 2 занят, 3 выключено
+    port-hint: string,
+    active: bool,
+    copy-hint: string,
+    checking: bool,
+}
+
+export struct TargetRow {
+    kind: int,         // 0 заголовок группы, 1 «как порт», 2 «Напрямую», 3 прокси
+    key: string,
+    label: string,
+    hint: string,
+}
+
+export struct PortRow {
+    addr: string,
+    port: int,
+    name: string,
+    proxy: string,
+    group: string,
+    exit-ip: string,
+    state: int,
+    hint: string,
+}
+
+export struct ProgramRow {
+    letter: string,
+    name: string,
+    path: string,
+    target: string,
+    target-hint: string,
+}
+
+export struct SiteRow {
+    domain: string,
+    extra: string,
+    target: string,
+    target-hint: string,
+}
+
+export struct ProcRow {
+    kind: int,         // 0 программа, 1 её файл
+    index: int,
+    name: string,
+    hint: string,
+    open: bool,
+    shared: bool,
+    selected: bool,
+}
+
+export struct CrumbRow {
+    label: string,
+    selected: bool,
+    last: bool,
+}
+
+export struct CaughtRow {
+    path: string,
+    hint: string,
+    shared: bool,
+    added: bool,
+}
+
+export struct LogRow {
+    time: string,
+    text: string,
+    bad: bool,
+}
+
+// ── Палитра макета ───────────────────────────────────────────────────────────
+
+export global P {
+    out property <color> bg: #141518;
+    out property <color> panel-head: #1a1c20;
+    out property <color> input: #16181b;
+    out property <color> input-main: #1b1d21;
+    out property <color> list-bg: #17191c;
+    out property <color> log-bg: #111214;
+    out property <color> card: #1c1e22;
+    out property <color> popup: #23252a;
+    out property <color> nav-active: #23262b;
+    out property <color> side-active: #262a31;
+    out property <color> btn: #202227;
+    out property <color> seg-active: #2a2d33;
+    out property <color> row-sel: #1f2b3d;
+    out property <color> row-active: #183326;
+    out property <color> row-active-text: #8ee6b8;
+    out property <color> row-child: #1a2230;
+    out property <color> line: #26282d;
+    out property <color> row-line: #23252a;
+    out property <color> border: #34373d;
+    out property <color> popup-border: #383b42;
+    out property <color> list-border: #2a2d32;
+    out property <color> text: #e8e9eb;
+    out property <color> text-soft: #c9ccd1;
+    out property <color> muted: #b8bcc2;
+    out property <color> dim: #9aa0a6;
+    out property <color> dim2: #8a9099;
+    out property <color> accent: #2f7cf6;
+    out property <color> accent-hover: #478df8;
+    out property <color> link: #7db4ff;
+    out property <color> green: #2fa36b;
+    out property <color> green-hover: #36b376;
+    out property <color> ok-dot: #3fb37f;
+    out property <color> ok-text: #5fd39a;
+    out property <color> warn-dot: #f0883e;
+    out property <color> warn-text: #f5a46b;
+    out property <color> gray-dot: #787e88;
+}
+
+// ── Базовые компоненты ───────────────────────────────────────────────────────
+
+component SvgIcon inherits Path {
+    in property <string> d;
+    in property <color> ink: P.text;
+    in property <float> stroke-w: 2;
+    commands: d;
+    width: 15px;
+    height: 15px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: ink;
+    stroke-width: stroke-w * 1px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+component StatusDot inherits Rectangle {
+    in property <int> state; // 0 нет, 1 зелёная, 2 оранжевая, 3 серая
+    visible: state != 0;
+    width: state != 0 ? 8px : 0px;
+    height: 8px;
+    border-radius: 4px;
+    background: state == 1 ? P.ok-dot : state == 2 ? P.warn-dot : state == 3 ? P.gray-dot : transparent;
+}
+
+component AppButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> ghost: false;
+    in property <bool> danger: false;
+    in property <length> btn-height: 34px;
+    in property <length> font-sz: 13px;
+    callback clicked;
+
+    height: btn-height;
+    width: lbl.preferred-width + 26px;
+    horizontal-stretch: 0;
+    border-radius: 6px;
+    border-width: primary ? 0px : 1px;
+    border-color: P.border;
+    background: primary
+        ? (ta.has-hover ? P.accent-hover : P.accent)
+        : ghost
+            ? (ta.has-hover ? #23262b : transparent)
+            : (ta.has-hover ? #292c33 : P.btn);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    lbl := Text {
+        text: root.text;
+        font-size: root.font-sz;
+        font-weight: primary ? 500 : 400;
+        color: primary ? #ffffff : danger ? P.warn-text : ghost ? P.muted : P.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component CopyIconBtn inherits Rectangle {
+    in property <string> tip;
+    callback clicked;
+    callback hovered(string);
+    callback unhovered(string);
+
+    width: 30px;
+    height: 30px;
+    border-radius: 6px;
+    background: ta.has-hover ? P.seg-active : transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        changed has-hover => {
+            if self.has-hover {
+                root.hovered(root.tip);
+            } else {
+                root.unhovered(root.tip);
+            }
+        }
+    }
+
+    SvgIcon {
+        d: "M9 9h11v11H9z M5 15V5a2 2 0 0 1 2-2h8";
+        ink: ta.has-hover ? P.text : P.muted;
+        stroke-w: 2;
+    }
+}
+
+component ToggleSwitch inherits Rectangle {
+    in property <bool> checked;
+    callback toggled;
+
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: checked ? P.accent : #4a4e56;
+    background: checked ? P.accent : P.seg-active;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+
+    Rectangle {
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        y: (parent.height - self.height) / 2;
+        width: 16px;
+        height: 16px;
+        border-radius: 8px;
+        background: root.checked ? #ffffff : P.dim;
+        animate x { duration: 120ms; }
+    }
+}
+
+component RadioOption inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked;
+
+    height: 24px;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+
+        Rectangle {
+            width: 15px;
+            height: 15px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 8px;
+            border-width: selected ? 4px : 1.5px;
+            border-color: selected ? P.accent : #5a5f69;
+            background: selected ? #ffffff : transparent;
+        }
+
+        Text {
+            text: root.label;
+            font-size: 13px;
+            color: P.text;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component SideNavBtn inherits Rectangle {
+    in property <string> text;
+    in property <int> count: -1;
+    in property <bool> active;
+    callback clicked;
+    callback right-clicked(length, length);
+
+    height: 36px;
+    border-radius: 6px;
+    background: active ? P.side-active : (ta.has-hover ? #1d2026 : transparent);
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+        pointer-event(e) => {
+            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                root.right-clicked(self.mouse-x, self.mouse-y);
+            }
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 8px;
+
+        Text {
+            text: root.text;
+            font-size: 13.5px;
+            font-weight: active ? 600 : 400;
+            color: active ? #ffffff : P.text-soft;
+            overflow: elide;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+        }
+
+        if count >= 0: Text {
+            text: root.count;
+            font-size: 12px;
+            color: P.dim;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component TableBox inherits Rectangle {
+    border-width: 1px;
+    border-color: P.line;
+    border-radius: 8px;
+    background: P.bg;
+    clip: true;
+}
+
+// Поле ввода с серой подсказкой (у стандартного LineEdit в тёмной теме подсказка почти как текст).
+component Field inherits Rectangle {
+    in property <string> hint;
+    in-out property <string> text;
+    callback edited(string);
+    callback accepted();
+    height: 34px;
+    LineEdit {
+        width: 100%;
+        height: 100%;
+        text <=> root.text;
+        edited(t) => { root.edited(t); }
+        accepted => { root.accepted(); }
+    }
+    if root.text == "": Text {
+        x: 12px;
+        height: 100%;
+        text: root.hint;
+        color: P.dim2;
+        vertical-alignment: center;
+    }
+}
+
+// ── Общий список «через» для диалогов 2, 4, 5, 6 ─────────────────────────────
+
+component TargetPicker inherits VerticalLayout {
+    in property <[TargetRow]> targets;
+    in-out property <string> search;
+    in-out property <string> selected-key;
+    in property <length> list-height: 200px;
+    callback search-edited(string);
+
+    spacing: 8px;
+
+    Field {
+        height: 34px;
+        hint: @tr("Search by IP or name");
+        text <=> root.search;
+        edited(t) => { root.search-edited(t); }
+    }
+
+    Rectangle {
+        height: root.list-height;
+        border-radius: 6px;
+        border-width: 1px;
+        border-color: P.list-border;
+        background: P.list-bg;
+        clip: true;
+
+        if root.targets.length == 0: Text {
+            text: @tr("Nothing found");
+            font-size: 13px;
+            color: P.dim;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+
+        ListView {
+            for t in root.targets: Rectangle {
+                height: 32px;
+                background: t.kind == 0
+                    ? transparent
+                    : (t.key == root.selected-key
+                        ? P.row-sel
+                        : (row-ta.has-hover ? #1c222d : transparent));
+
+                if t.kind != 0: Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                row-ta := TouchArea {
+                    enabled: t.kind != 0;
+                    mouse-cursor: t.kind != 0 ? pointer : default;
+                    clicked => {
+                        if t.kind != 0 {
+                            root.selected-key = t.key;
+                        }
+                    }
+                }
+
+                if t.kind == 0: HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    Text {
+                        text: t.label;
+                        font-size: 11px;
+                        font-weight: 600;
+                        letter-spacing: 0.8px;
+                        color: P.dim;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+
+                if t.kind != 0: HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+
+                    Text {
+                        text: t.label;
+                        font-family: "Segoe UI";
+                        font-size: t.kind == 3 ? 12.5px : 13px;
+                        color: P.text;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    if t.hint != "": Text {
+                        text: t.hint;
+                        font-size: 12px;
+                        color: P.dim;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Главное окно ─────────────────────────────────────────────────────────────
+
+export component AppWindow inherits Window {
+    title: "Shuntway";
+    icon: @image-url("../res/icon-32.png");
+    preferred-width: 1160px;
+    preferred-height: 760px;
+    min-width: 900px;
+    min-height: 600px;
+    background: P.bg;
+    default-font-family: "Segoe UI";
+    default-font-size: 14px;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    // ── Общие свойства
+    in property <bool> enabled;
+    // «Включено», а Xray не работает (не запустился или упал): красная «Ошибка», клик — запустить снова.
+    in property <bool> failed;
+    in property <int> mode;                    // 0 Только порты, 1 Всё кроме искл., 2 Порты и программы, 3 Всё через VPN
+    in-out property <int> page: 0;             // 0 Выходы, 1 Программы, 2 Сайты, 3 Настройки
+    in-out property <int> settings-page: 0;    // 0 Порты, 1 Общие, 2 Журнал
+    in property <string> message;
+    in property <bool> message-bad;
+
+    callback set-enabled(bool);
+    callback set-mode(int);
+    callback page-changed(int);
+    callback settings-page-changed(int);
+
+    // ── Выходы
+    in property <[GroupRow]> groups;
+    in-out property <int> current-group;
+    in property <[ProxyRow]> proxies;
+    in property <string> group-title;
+    in property <int> count-all;
+    in property <int> count-ok;
+    in property <int> count-bad;
+    in-out property <int> filter;
+    in-out property <string> search;
+    in-out property <string> selected-proxy;
+
+    callback select-group(int);
+    callback add-group();
+    callback group-rename(string);
+    callback group-delete(string);
+    callback search-edited(string);
+    callback filter-changed(int);
+    callback select-proxy(string);
+    callback check-proxy(string);
+    callback check-all();
+    callback open-paste();
+    callback proxy-enable(string);
+    callback proxy-check(string);
+    callback proxy-copy(string);
+    callback proxy-give-port(string);
+    callback proxy-rename(string);
+    callback proxy-edit(string);
+    callback proxy-move(string, string);
+    callback proxy-replace(string);
+    callback proxy-delete(string);
+
+    // ── Программы / Сайты
+    in property <[ProgramRow]> programs;
+    in property <string> programs-note;
+    callback add-program();
+    callback program-change(int);
+    callback program-edit(int);
+    callback program-open-folder(int);
+    callback program-delete(int);
+
+    in property <[SiteRow]> sites;
+    in property <string> sites-note;
+    callback add-site();
+    callback site-change(int);
+    callback site-edit(int);
+    callback site-delete(int);
+
+    // ── Настройки
+    in property <[PortRow]> ports;
+    callback add-port();
+    callback port-edit(int);
+    callback port-change-proxy(int);
+    callback port-check(int);
+    callback port-copy(int);
+    callback port-delete(int);
+
+    in property <bool> autostart;
+    in property <bool> firewall;
+    in property <int> on-start;                // 0 сразу включаться, 1 ждать клика
+    in property <int> language;                // 0 как в Windows, 1 English, 2 Русский
+    in property <int> start-mode;              // -1 последний, 0..3
+    in property <string> app-version;
+    in property <string> app-status;           // «доступна 0.2.0» / «последняя» / пусто (ещё не проверяли)
+    in property <bool> update-available;       // точка у «Настроек»
+    in property <string> xray-version;
+    in property <string> xray-status;
+    in property <string> xray-previous;
+    callback set-autostart(bool);
+    callback set-firewall(bool);
+    callback set-on-start(int);
+    callback set-language(int);
+    callback set-start-mode(int);
+    callback check-updates();
+    callback xray-rollback();
+    callback export-settings();
+    callback import-settings();
+
+    in property <[LogRow]> log;
+    callback log-copy();
+    callback log-clear();
+
+    // ── Окна (dialog 0..7)
+    in-out property <int> dialog: 0;
+    callback close-dialog();
+
+    // 1 Вставить список
+    in-out property <string> paste-text;
+    in-out property <int> paste-type;
+    in property <string> paste-error;
+    callback paste-ok();
+
+    // 2 Порт
+    in property <string> port-title;
+    in-out property <string> port-listen;
+    in-out property <string> port-number;
+    in-out property <string> port-name;
+    in property <string> port-status;
+    in property <bool> port-status-ok;
+    in-out property <string> target-key;
+    // Выбор «через» сменился (предупреждение в окне «Программа»).
+    callback target-changed(string);
+    changed target-key => { root.target-changed(self.target-key); }
+    // Смена адреса порта (127.0.0.1 ↔ 0.0.0.0) — занятость порта проверяется заново.
+    callback port-listen-changed();
+    changed port-listen => { root.port-listen-changed(); }
+    in property <bool> port-is-new;
+    callback port-number-edited(string);
+    callback port-ok();
+
+    // 8 Изменить прокси
+    in-out property <string> pe-name;
+    in property <bool> pe-vless;
+    // HTTP / SOCKS5: 0 HTTP, 1 HTTPS, 2 SOCKS5
+    in-out property <int> pe-type;
+    in-out property <string> pe-address;
+    in-out property <string> pe-port;
+    in-out property <string> pe-user;
+    in-out property <string> pe-pass;
+    // VLESS: что сейчас (или что даст новая ссылка), новая ссылка, настройки клиента
+    in property <string> pe-summary;
+    in-out property <string> pe-link;
+    in property <string> pe-network;
+    in property <bool> pe-vision;
+    in-out property <bool> pe-mux;
+    // Режим XHTTP: 0 auto, 1 packet-up, 2 stream-up, 3 stream-one
+    in-out property <int> pe-xmode;
+    in property <string> pe-error;
+    callback pe-link-edited(string);
+    callback proxy-edit-ok();
+
+    // 3 Текст
+    in property <string> text-title;
+    in-out property <string> text-value;
+    callback text-ok();
+
+    // 4 Выбор «через»
+    in property <string> pick-title;
+    in property <string> pick-note;
+    callback pick-ok();
+
+    // 5 Программа
+    in property <[ProcRow]> procs;
+    in-out property <string> proc-search;
+    callback proc-search-edited(string);
+    callback proc-toggle(int);
+    callback proc-select(int);
+    in property <[CrumbRow]> crumbs;
+    callback crumb-select(int);
+    in property <[CaughtRow]> caught;
+    callback caught-add(int);
+    callback caught-remove(int);
+    callback add-file();
+    callback pick-window();
+    callback browse-exe();
+    in property <string> prog-warning;
+    in property <string> prog-title;
+    callback prog-ok();
+
+    // 6 Сайт
+    in property <string> site-title;
+    in-out property <string> site-domain;
+    in-out property <string> site-extra;
+    callback site-ok();
+
+    // 7 Подтверждение
+    in property <string> confirm-text;
+    callback confirm-ok();
+
+    // Общий список «через»
+    in property <[TargetRow]> targets;
+    in-out property <string> target-search;
+    callback target-search-edited(string);
+
+    // Внутреннее состояние интерфейса
+    private property <string> hover-hint;
+    private property <int> selected-port: -1;
+    private property <int> selected-program: -1;
+    private property <int> selected-site: -1;
+
+    // Общие ширины колонок «Выходы» для шапки и строк
+    private property <length> exit-col-ip: 120px;
+    private property <length> exit-col-type: 70px;
+    private property <length> exit-col-ping: 110px;
+    private property <length> exit-col-port: 80px;
+    private property <length> exit-col-copy: 34px;
+    private property <length> exit-col-country: 110px;
+    // Ширина «Прокси» — остаток таблицы (14px — место под полосу прокрутки; одинаково в шапке и строках).
+    private property <length> exit-col-addr: max(150px, root.width - 230px - 40px - 2px - 20px - 60px - 14px
+        - exit-col-ip - exit-col-type - exit-col-country - exit-col-ping - exit-col-port - exit-col-copy);
+
+    private property <[string]> mode-names: [
+        @tr("Ports only"),
+        @tr("All except exclusions"),
+        @tr("Ports and apps"),
+        @tr("All via VPN"),
+    ];
+    private property <[string]> mode-descs: [
+        @tr("everything else direct"),
+        @tr("ports, apps, and sites use their own rules"),
+        @tr("everything else direct"),
+        @tr("including ports, without rules"),
+    ];
+
+    function show-hint(h: string) {
+        if h != "" {
+            root.hover-hint = h;
+        }
+    }
+    function hide-hint(h: string) {
+        if root.hover-hint == h {
+            root.hover-hint = "";
+        }
+    }
+
+    // ── Всплывающее меню режима
+    mode-popup := PopupWindow {
+        x: mode-btn.absolute-position.x + mode-btn.width - 340px;
+        y: mode-btn.absolute-position.y + mode-btn.height + 6px;
+        width: 340px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+
+        Rectangle {
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: P.popup-border;
+            background: P.popup;
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+
+                for m-name[i] in root.mode-names: Rectangle {
+                    border-radius: 6px;
+                    background: root.mode == i
+                        ? P.row-sel
+                        : (m-ta.has-hover ? #2b2e35 : transparent);
+
+                    m-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.set-mode(i);
+                            mode-popup.close();
+                        }
+                    }
+
+                    VerticalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 8px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: m-name;
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: P.text;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            if root.mode == i: Text {
+                                text: "✓";
+                                font-size: 13px;
+                                font-weight: 700;
+                                color: P.link;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        Text {
+                            text: root.mode-descs[i];
+                            font-size: 12px;
+                            color: P.dim;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ── Основная разметка окна ───────────────────────────────────────────────
+    VerticalLayout {
+        // Шапка
+        Rectangle {
+            height: 52px;
+            background: P.bg;
+            Rectangle { y: parent.height - 1px; height: 1px; background: P.line; }
+
+            HorizontalLayout {
+                padding-left: 20px;
+                padding-right: 20px;
+                spacing: 12px;
+
+                // Название слева
+                Text {
+                    text: "Shuntway";
+                    font-size: 13px;
+                    font-weight: 600;
+                    letter-spacing: 0.3px;
+                    color: P.muted;
+                    vertical-alignment: center;
+                }
+
+                Rectangle { width: 48px; }
+
+                // Вкладки — сразу после названия
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+
+                    for tab[i] in [@tr("Exits"), @tr("Apps"), @tr("Sites"), @tr("Settings")]: Rectangle {
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        min-width: tab-lbl.preferred-width + 24px;
+                        border-radius: 6px;
+                        background: root.page == i ? P.nav-active : (tab-ta.has-hover ? #1d2025 : transparent);
+
+                        tab-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => {
+                                root.page = i;
+                                root.page-changed(i);
+                            }
+                        }
+
+                        tab-lbl := Text {
+                            text: tab;
+                            font-size: 13px;
+                            color: root.page == i ? P.text : P.muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        // Есть обновление — точка у «Настроек».
+                        if i == 3 && root.update-available: Rectangle {
+                            x: parent.width - 9px;
+                            y: 6px;
+                            width: 6px;
+                            height: 6px;
+                            border-radius: 3px;
+                            background: #4f8cff;
+                        }
+                    }
+                }
+
+                Rectangle { horizontal-stretch: 1; }
+
+                // Справа: кнопка режима + Включено/Выключено
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    mode-btn := Rectangle {
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        min-width: mode-row.preferred-width + 24px;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: mode-ta.has-hover ? #4a5a75 : P.border;
+                        background: mode-ta.has-hover ? P.nav-active : P.btn;
+
+                        mode-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { mode-popup.show(); }
+                        }
+
+                        mode-row := HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 8px;
+
+                            Text {
+                                text: root.mode >= 0 && root.mode < 4 ? root.mode-names[root.mode] : @tr("Mode");
+                                font-size: 13px;
+                                color: P.text;
+                                vertical-alignment: center;
+                            }
+
+                            SvgIcon {
+                                d: "M6 9l6 6 6-6";
+                                ink: P.text;
+                                width: 14px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                    }
+
+                    // При ошибке — отдельная кнопка «Выключить» (основная кнопка тогда запускает снова).
+                    if root.failed: Rectangle {
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        min-width: off-lbl.preferred-width + 24px;
+                        border-radius: 16px;
+                        border-width: 1px;
+                        border-color: P.popup-border;
+                        background: off-ta.has-hover ? P.border : P.seg-active;
+
+                        off-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.set-enabled(false); }
+                        }
+
+                        off-lbl := Text {
+                            text: @tr("Turn off");
+                            font-size: 13px;
+                            color: P.text-soft;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    Rectangle {
+                        height: 32px;
+                        y: (parent.height - self.height) / 2;
+                        min-width: en-row.preferred-width + 24px;
+                        border-radius: 16px;
+                        border-width: root.enabled ? 0px : 1px;
+                        border-color: P.popup-border;
+                        background: root.failed
+                            ? (en-ta.has-hover ? #c4553a : #a8432b)
+                            : root.enabled
+                            ? (en-ta.has-hover ? P.green-hover : P.green)
+                            : (en-ta.has-hover ? P.border : P.seg-active);
+
+                        en-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.set-enabled(root.failed || !root.enabled); }
+                        }
+
+                        en-row := HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 14px;
+                            spacing: 8px;
+
+                            SvgIcon {
+                                d: "M12 3v8 M6.3 6.6a8 8 0 1 0 11.4 0";
+                                ink: root.enabled ? #ffffff : P.text-soft;
+                                stroke-w: 2.3;
+                                width: 15px;
+                                height: 15px;
+                                y: (parent.height - self.height) / 2;
+                            }
+
+                            Text {
+                                text: root.failed ? @tr("Error — start") : root.enabled ? @tr("On") : @tr("Off");
+                                font-size: 13px;
+                                font-weight: 600;
+                                color: root.enabled ? #ffffff : P.text-soft;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ── Содержимое страниц ───────────────────────────────────────────────
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+
+            // ══ Страница 0: Выходы ══════════════════════════════════════════
+            if root.page == 0: HorizontalLayout {
+                // Левая панель групп
+                Rectangle {
+                    width: 230px;
+                    background: P.bg;
+                    Rectangle { x: parent.width - 1px; width: 1px; background: P.line; }
+
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 16px;
+                        padding-bottom: 16px;
+                        spacing: 4px;
+
+                        Text {
+                            text: @tr("GROUPS");
+                            font-size: 11px;
+                            font-weight: 600;
+                            letter-spacing: 0.8px;
+                            color: P.dim;
+                            height: 22px;
+                        }
+
+                        if root.groups.length == 0: Rectangle {
+                            height: 36px;
+                            Text {
+                                text: @tr("No groups");
+                                font-size: 13px;
+                                color: P.dim;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.groups.length > 0: ListView {
+                            vertical-stretch: 1;
+                            for g[i] in root.groups: cm-group := ContextMenuArea {
+                                height: 40px;
+                                Menu {
+                                    MenuItem {
+                                        title: @tr("Rename");
+                                        activated => { root.group-rename(g.id); }
+                                    }
+                                    MenuItem {
+                                        title: @tr("Delete");
+                                        activated => { root.group-delete(g.id); }
+                                    }
+                                }
+                                SideNavBtn {
+                                    y: 2px;
+                                    height: 36px;
+                                    text: g.name;
+                                    count: g.count;
+                                    active: i == root.current-group;
+                                    clicked => {
+                                        root.current-group = i;
+                                        root.select-group(i);
+                                    }
+                                    right-clicked(x, y) => { cm-group.show({ x: x, y: y + 2px }); }
+                                }
+                            }
+                        }
+
+                        if root.groups.length == 0: Rectangle { vertical-stretch: 1; }
+
+                        Rectangle {
+                            height: 36px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: newgrp-ta.has-hover ? #4e535c : #3a3d43;
+                            background: newgrp-ta.has-hover ? #1d2026 : transparent;
+
+                            newgrp-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.add-group(); }
+                            }
+
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 8px;
+                                alignment: start;
+
+                                SvgIcon {
+                                    d: "M12 5v14 M5 12h14";
+                                    ink: P.muted;
+                                    width: 14px;
+                                    height: 14px;
+                                    y: (parent.height - self.height) / 2;
+                                }
+
+                                Text {
+                                    text: @tr("New group");
+                                    font-size: 13.5px;
+                                    color: P.muted;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Правая область таблицы прокси
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 16px;
+                    padding-bottom: 16px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: root.group-title;
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: P.text;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        AppButton {
+                            text: @tr("Paste list");
+                            clicked => { root.open-paste(); }
+                        }
+                        AppButton {
+                            text: @tr("Check all");
+                            clicked => { root.check-all(); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+
+                        Field {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            height: 34px;
+                            hint: @tr("Search");
+                            text <=> root.search;
+                            edited(t) => { root.search-edited(t); }
+                        }
+
+                        // Сегментный фильтр
+                        Rectangle {
+                            height: 34px;
+                            width: filter-row.preferred-width + 2px;
+                            horizontal-stretch: 0;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: P.border;
+                            background: P.bg;
+                            clip: true;
+
+                            filter-row := HorizontalLayout {
+                                for f-idx in [0, 1, 2]: HorizontalLayout {
+                                    if f-idx > 0: Rectangle { width: 1px; background: P.border; }
+                                    Rectangle {
+                                        width: flbl.preferred-width + 24px;
+                                        horizontal-stretch: 0;
+                                        background: root.filter == f-idx
+                                            ? P.seg-active
+                                            : (fta.has-hover ? #1d2026 : transparent);
+
+                                        fta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => {
+                                                root.filter = f-idx;
+                                                root.filter-changed(f-idx);
+                                            }
+                                        }
+
+                                        flbl := Text {
+                                            text: f-idx == 0
+                                                ? @tr("All {}", root.count-all)
+                                                : f-idx == 1
+                                                    ? @tr("Responding {}", root.count-ok)
+                                                    : @tr("Not responding {}", root.count-bad);
+                                            font-size: 13px;
+                                            color: root.filter == f-idx ? P.text : P.muted;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Таблица прокси (ListView)
+                    TableBox {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            // Шапка колонок
+                            Rectangle {
+                                height: 36px;
+                                background: P.panel-head;
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                HorizontalLayout {
+                                    alignment: start;
+                                    padding-left: 12px;
+                                    padding-right: 8px;
+                                    spacing: 10px;
+
+                                    Rectangle {
+                                        width: root.exit-col-addr;
+                                        // адрес
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Rectangle {
+                                        width: root.exit-col-ip;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Rectangle {
+                                        width: root.exit-col-type;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Type"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Rectangle {
+                                        width: root.exit-col-country;
+                                        // страна
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Country"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Rectangle {
+                                        width: root.exit-col-ping;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Latency"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Rectangle {
+                                        width: root.exit-col-port;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                    }
+                                    Rectangle { width: root.exit-col-copy; }
+                                }
+                            }
+
+                            if root.proxies.length == 0: Rectangle {
+                                height: 36px;
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+                                Text {
+                                    x: 12px;
+                                    text: @tr("No proxies");
+                                    font-size: 13px;
+                                    color: P.dim;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            // Клавиши как в меню: Del — удалить, F2 — переименовать, Ctrl+C — копировать (у выбранной строки).
+                            proxy-keys := FocusScope {
+                                height: 0px;
+                                key-pressed(e) => {
+                                    if (root.selected-proxy == "") { return reject; }
+                                    if (e.text == Key.Delete) { root.proxy-delete(root.selected-proxy); return accept; }
+                                    if (e.text == Key.F2) { root.proxy-rename(root.selected-proxy); return accept; }
+                                    if (e.modifiers.control && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С")) { root.proxy-copy(root.selected-proxy); return accept; }
+                                    reject
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+
+                                for p in root.proxies: cm-proxy := ContextMenuArea {
+                                    height: 36px;
+
+                                    Menu {
+                                        MenuItem {
+                                            title: @tr("Turn on");
+                                            activated => { root.proxy-enable(p.id); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Check");
+                                            activated => { root.proxy-check(p.id); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Copy (Ctrl+C)");
+                                            activated => { root.proxy-copy(p.id); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Assign port…");
+                                            activated => { root.proxy-give-port(p.id); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Edit…");
+                                            activated => { root.proxy-edit(p.id); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Rename (F2)");
+                                            activated => { root.proxy-rename(p.id); }
+                                        }
+                                        Menu {
+                                            title: @tr("Move to group");
+                                            for g in root.groups: MenuItem {
+                                                title: g.name;
+                                                activated => { root.proxy-move(p.id, g.id); }
+                                            }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Replace everywhere with…");
+                                            activated => { root.proxy-replace(p.id); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Delete (Del)");
+                                            activated => { root.proxy-delete(p.id); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 36px;
+                                        clip: true;
+                                        background: p.id == root.selected-proxy
+                                            ? P.row-sel
+                                            : p.active
+                                                ? P.row-active
+                                                : (prow-ta.has-hover ? #191c21 : transparent);
+
+                                        Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                        prow-ta := TouchArea {
+                                            pointer-event(e) => {
+                                                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                                                    root.selected-proxy = p.id; root.select-proxy(p.id);
+                                                    cm-proxy.show({ x: self.mouse-x, y: self.mouse-y });
+                                                }
+                                            }
+                                            clicked => {
+                                                root.selected-proxy = p.id;
+                                                root.select-proxy(p.id);
+                                                proxy-keys.focus();
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            alignment: start;
+                                            padding-left: 12px;
+                                            padding-right: 8px;
+                                            spacing: 10px;
+
+                                            Rectangle {
+                                                width: root.exit-col-addr;
+                                                // адрес
+                                                clip: true;
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: p.addr;
+                                                    font-family: "Segoe UI";
+                                                    font-size: 13px;
+                                                    font-weight: p.active ? 600 : 400;
+                                                    color: p.active ? P.row-active-text : P.text;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: root.exit-col-ip;
+                                                clip: true;
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: p.exit-ip;
+                                                    font-family: "Segoe UI";
+                                                    font-size: 13px;
+                                                    font-weight: p.active ? 600 : 400;
+                                                    color: p.active ? P.row-active-text : P.text;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: root.exit-col-type;
+                                                clip: true;
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: p.type;
+                                                    font-size: 13px;
+                                                    font-weight: p.active ? 600 : 400;
+                                                    color: p.active ? P.row-active-text : P.muted;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: root.exit-col-country;
+                                                // страна
+                                                clip: true;
+                                                Text {
+                                                    width: 100%;
+                                                    height: 100%;
+                                                    text: p.country;
+                                                    font-size: 13px;
+                                                    font-weight: p.active ? 600 : 400;
+                                                    color: p.active ? P.row-active-text : P.muted;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+                                            }
+
+                                            // Отклик + кнопка ↻ у выбранной строки
+                                            Rectangle {
+                                                width: root.exit-col-ping;
+                                                clip: true;
+
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    alignment: start;
+
+                                                    if p.state == 1 || p.state == 2: StatusDot {
+                                                        state: p.state;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+
+                                                    Text {
+                                                        text: p.checking ? "…" : p.ping;
+                                                        font-size: 13px;
+                                                        font-weight: p.active ? 600 : 400;
+                                                        color: p.active ? P.row-active-text : P.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+
+                                                    if p.id == root.selected-proxy: Rectangle {
+                                                        width: 24px;
+                                                        height: 24px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        border-radius: 4px;
+                                                        background: chk-ta.has-hover ? #3b4b66 : #2f3c52;
+
+                                                        chk-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.check-proxy(p.id); }
+                                                        }
+
+                                                        SvgIcon {
+                                                            d: "M20 12a8 8 0 1 1-2.3-5.7 M20 4v5h-5";
+                                                            ink: #cfe0ff;
+                                                            stroke-w: 2.2;
+                                                            width: 14px;
+                                                            height: 14px;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            // Порт + точка + подсказка port-hint
+                                            Rectangle {
+                                                width: root.exit-col-port;
+                                                clip: true;
+
+                                                port-cell-ta := TouchArea {
+                                                    clicked => {
+                                                        root.selected-proxy = p.id;
+                                                        root.select-proxy(p.id);
+                                                    }
+                                                    changed has-hover => {
+                                                        if self.has-hover {
+                                                            root.show-hint(p.port-hint);
+                                                        } else {
+                                                            root.hide-hint(p.port-hint);
+                                                        }
+                                                    }
+                                                }
+
+                                                HorizontalLayout {
+                                                    spacing: 6px;
+                                                    alignment: start;
+
+                                                    if p.port-state != 0: StatusDot {
+                                                        state: p.port-state;
+                                                        y: (parent.height - self.height) / 2;
+                                                    }
+
+                                                    Text {
+                                                        text: p.port;
+                                                        font-family: "Segoe UI";
+                                                        font-size: 13px;
+                                                        font-weight: p.active ? 600 : 400;
+                                                        color: p.active ? P.row-active-text : P.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                width: root.exit-col-copy;
+                                                CopyIconBtn {
+                                                    x: (parent.width - self.width) / 2;
+                                                    y: (parent.height - self.height) / 2;
+                                                    tip: p.copy-hint;
+                                                    clicked => { root.proxy-copy(p.id); }
+                                                    hovered(t) => { root.show-hint(t); }
+                                                    unhovered(t) => { root.hide-hint(t); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ══ Страница 1: Программы ═══════════════════════════════════════
+            if root.page == 1: HorizontalLayout {
+                alignment: center;
+                padding: 20px;
+
+                VerticalLayout {
+                    width: min(1040px, root.width - 40px);
+                    horizontal-stretch: 1;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: @tr("Apps");
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: P.text;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        AppButton {
+                            text: @tr("+ App");
+                            primary: true;
+                            clicked => { root.add-program(); }
+                        }
+                    }
+
+                    if root.programs-note != "": Text {
+                        text: root.programs-note;
+                        font-size: 13px;
+                        color: P.warn-text;
+                        wrap: word-wrap;
+                    }
+
+                    TableBox {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            Rectangle {
+                                height: 36px;
+                                background: P.panel-head;
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 12px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("App"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Via"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+
+                            if root.programs.length == 0: Rectangle {
+                                height: 36px;
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+                                Text {
+                                    x: 12px;
+                                    text: @tr("No apps");
+                                    font-size: 13px;
+                                    color: P.dim;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+
+                                for pr[i] in root.programs: cm-prog := ContextMenuArea {
+                                    height: 36px;
+
+                                    Menu {
+                                        MenuItem {
+                                            title: @tr("Change \"Via\"…");
+                                            activated => { root.program-change(i); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Edit…");
+                                            activated => { root.program-edit(i); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Open folder");
+                                            activated => { root.program-open-folder(i); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Delete");
+                                            activated => { root.program-delete(i); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 36px;
+                                        clip: true;
+                                        background: root.selected-program == i
+                                            ? P.row-sel
+                                            : (pr-ta.has-hover ? #191c21 : transparent);
+
+                                        Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                        pr-ta := TouchArea {
+                                            pointer-event(e) => {
+                                                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                                                    root.selected-program = i;
+                                                    cm-prog.show({ x: self.mouse-x, y: self.mouse-y });
+                                                }
+                                            }
+                                            clicked => { root.selected-program = i; }
+                                            double-clicked => { root.program-edit(i); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            spacing: 12px;
+
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                clip: true;
+
+                                                HorizontalLayout {
+                                                    spacing: 10px;
+
+                                                    Rectangle {
+                                                        width: 24px;
+                                                        height: 24px;
+                                                        y: (parent.height - self.height) / 2;
+                                                        border-radius: 6px;
+                                                        background: P.seg-active;
+
+                                                        Text {
+                                                            text: pr.letter;
+                                                            font-size: 11.5px;
+                                                            font-weight: 600;
+                                                            color: P.text-soft;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        alignment: center;
+                                                        spacing: 0px;
+
+                                                        Text {
+                                                            text: pr.name;
+                                                            font-size: 13px;
+                                                            font-weight: 500;
+                                                            color: P.text;
+                                                            overflow: elide;
+                                                        }
+                                                        Text {
+                                                            text: pr.path;
+                                                            font-family: "Segoe UI";
+                                                            font-size: 11px;
+                                                            color: P.dim;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                clip: true;
+
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+
+                                                    Text {
+                                                        text: pr.target;
+                                                        font-family: "Segoe UI";
+                                                        font-size: pr.target == @tr("Direct") ? 13px : 12.5px;
+                                                        color: P.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+
+                                                    if pr.target-hint != "": Text {
+                                                        text: pr.target-hint;
+                                                        font-size: 12px;
+                                                        color: P.dim;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ══ Страница 2: Сайты ═══════════════════════════════════════════
+            if root.page == 2: HorizontalLayout {
+                alignment: center;
+                padding: 20px;
+
+                VerticalLayout {
+                    width: min(1040px, root.width - 40px);
+                    horizontal-stretch: 1;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        spacing: 12px;
+                        Text {
+                            text: @tr("Sites");
+                            font-size: 18px;
+                            font-weight: 600;
+                            color: P.text;
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        AppButton {
+                            text: @tr("+ Site");
+                            primary: true;
+                            clicked => { root.add-site(); }
+                        }
+                    }
+
+                    if root.sites-note != "": Text {
+                        text: root.sites-note;
+                        font-size: 13px;
+                        color: P.warn-text;
+                        wrap: word-wrap;
+                    }
+
+                    TableBox {
+                        vertical-stretch: 1;
+
+                        VerticalLayout {
+                            Rectangle {
+                                height: 36px;
+                                background: P.panel-head;
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                HorizontalLayout {
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    spacing: 12px;
+
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Site"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                    }
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        preferred-width: 0px;
+                                        clip: true;
+                                        Text { width: 100%; height: 100%; text: @tr("Via"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                    }
+                                }
+                            }
+
+                            if root.sites.length == 0: Rectangle {
+                                height: 36px;
+                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+                                Text {
+                                    x: 12px;
+                                    text: @tr("No sites");
+                                    font-size: 13px;
+                                    color: P.dim;
+                                    vertical-alignment: center;
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+
+                                for s[i] in root.sites: cm-site := ContextMenuArea {
+                                    height: 36px;
+
+                                    Menu {
+                                        MenuItem {
+                                            title: @tr("Change \"Via\"…");
+                                            activated => { root.site-change(i); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Site domains…");
+                                            activated => { root.site-edit(i); }
+                                        }
+                                        MenuItem {
+                                            title: @tr("Delete");
+                                            activated => { root.site-delete(i); }
+                                        }
+                                    }
+
+                                    Rectangle {
+                                        height: 36px;
+                                        clip: true;
+                                        background: root.selected-site == i
+                                            ? P.row-sel
+                                            : (site-ta.has-hover ? #191c21 : transparent);
+
+                                        Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                        site-ta := TouchArea {
+                                            pointer-event(e) => {
+                                                if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                                                    root.selected-site = i;
+                                                    cm-site.show({ x: self.mouse-x, y: self.mouse-y });
+                                                }
+                                            }
+                                            clicked => { root.selected-site = i; }
+                                            double-clicked => { root.site-edit(i); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: 12px;
+                                            padding-right: 12px;
+                                            spacing: 12px;
+
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                clip: true;
+
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+
+                                                    Text {
+                                                        text: s.domain;
+                                                        font-size: 13px;
+                                                        font-weight: 500;
+                                                        color: P.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    if s.extra != "": Text {
+                                                        text: s.extra;
+                                                        font-size: 12px;
+                                                        color: P.dim;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+
+                                            Rectangle {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                preferred-width: 0px;
+                                                clip: true;
+
+                                                HorizontalLayout {
+                                                    spacing: 8px;
+                                                    alignment: start;
+
+                                                    Text {
+                                                        text: s.target;
+                                                        font-family: "Segoe UI";
+                                                        font-size: s.target == @tr("Direct") ? 13px : 12.5px;
+                                                        color: P.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                    if s.target-hint != "": Text {
+                                                        text: s.target-hint;
+                                                        font-size: 12px;
+                                                        color: P.dim;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ══ Страница 3: Настройки ═══════════════════════════════════════
+            if root.page == 3: HorizontalLayout {
+                // Левая колонка настроек
+                Rectangle {
+                    width: 210px;
+                    background: P.bg;
+                    Rectangle { x: parent.width - 1px; width: 1px; background: P.line; }
+
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 16px;
+                        padding-bottom: 16px;
+                        spacing: 4px;
+                        alignment: start;
+
+                        for sub[i] in [@tr("Ports"), @tr("General"), @tr("Log")]: SideNavBtn {
+                            text: sub;
+                            active: root.settings-page == i;
+                            clicked => {
+                                root.settings-page = i;
+                                root.settings-page-changed(i);
+                            }
+                        }
+                    }
+                }
+
+                // Содержимое настроек
+                Rectangle {
+                    horizontal-stretch: 1;
+                    clip: true;
+
+                    // ── Порты (settings-page == 0)
+                    if root.settings-page == 0: VerticalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 16px;
+                        padding-bottom: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: @tr("Ports");
+                                font-size: 18px;
+                                font-weight: 600;
+                                color: P.text;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            AppButton {
+                                text: @tr("+ Port");
+                                primary: true;
+                                clicked => { root.add-port(); }
+                            }
+                        }
+
+                        TableBox {
+                            vertical-stretch: 1;
+
+                            VerticalLayout {
+                                Rectangle {
+                                    height: 36px;
+                                    background: P.panel-head;
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                    HorizontalLayout {
+                                        padding-left: 12px;
+                                        padding-right: 8px;
+                                        spacing: 10px;
+
+                                        Rectangle {
+                                            width: 165px;
+                                            clip: true;
+                                            Text { width: 100%; height: 100%; text: @tr("Port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                        }
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            clip: true;
+                                            Text { width: 100%; height: 100%; text: @tr("Name"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                        }
+                                        Rectangle {
+                                            width: 170px;
+                                            clip: true;
+                                            Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                        }
+                                        Rectangle {
+                                            width: 130px;
+                                            clip: true;
+                                            Text { width: 100%; height: 100%; text: @tr("Group"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                        }
+                                        Rectangle {
+                                            width: 120px;
+                                            clip: true;
+                                            Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                        }
+                                        Rectangle { width: 34px; }
+                                    }
+                                }
+
+                                if root.ports.length == 0: Rectangle {
+                                    height: 36px;
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+                                    Text {
+                                        x: 12px;
+                                        text: @tr("No ports");
+                                        font-size: 13px;
+                                        color: P.dim;
+                                        vertical-alignment: center;
+                                    }
+                                }
+
+                                ListView {
+                                    vertical-stretch: 1;
+
+                                    for p[i] in root.ports: cm-port := ContextMenuArea {
+                                        height: 36px;
+
+                                        Menu {
+                                            MenuItem {
+                                                title: @tr("Edit…");
+                                                activated => { root.port-edit(i); }
+                                            }
+                                            MenuItem {
+                                                title: @tr("Change proxy…");
+                                                activated => { root.port-change-proxy(i); }
+                                            }
+                                            MenuItem {
+                                                title: @tr("Check");
+                                                activated => { root.port-check(i); }
+                                            }
+                                            MenuItem {
+                                                title: @tr("Copy address");
+                                                activated => { root.port-copy(i); }
+                                            }
+                                            MenuItem {
+                                                title: @tr("Delete port");
+                                                activated => { root.port-delete(i); }
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            height: 36px;
+                                            clip: true;
+                                            background: root.selected-port == i
+                                                ? P.row-sel
+                                                : (port-row-ta.has-hover ? #191c21 : transparent);
+
+                                            Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                            port-row-ta := TouchArea {
+                                                pointer-event(e) => {
+                                                    if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                                                        root.selected-port = i;
+                                                        cm-port.show({ x: self.mouse-x, y: self.mouse-y });
+                                                    }
+                                                }
+                                                clicked => { root.selected-port = i; }
+                                                double-clicked => { root.port-edit(i); }
+                                                changed has-hover => {
+                                                    if self.has-hover {
+                                                        root.show-hint(p.hint);
+                                                    } else {
+                                                        root.hide-hint(p.hint);
+                                                    }
+                                                }
+                                            }
+
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 8px;
+                                                spacing: 10px;
+
+                                                Rectangle {
+                                                    width: 165px;
+                                                    clip: true;
+
+                                                    HorizontalLayout {
+                                                        spacing: 6px;
+                                                        alignment: start;
+
+                                                        if p.state != 0: StatusDot {
+                                                            state: p.state;
+                                                            y: (parent.height - self.height) / 2;
+                                                        }
+
+                                                        Text {
+                                                            text: p.addr;
+                                                            font-family: "Segoe UI";
+                                                            font-size: 13px;
+                                                            color: P.text;
+                                                            vertical-alignment: center;
+                                                            overflow: elide;
+                                                        }
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    clip: true;
+                                                    Text {
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        text: p.name;
+                                                        font-size: 13px;
+                                                        color: P.text;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 170px;
+                                                    clip: true;
+                                                    Text {
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        text: p.proxy;
+                                                        font-family: "Segoe UI";
+                                                        font-size: 13px;
+                                                        color: P.text-soft;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 130px;
+                                                    clip: true;
+                                                    Text {
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        text: p.group;
+                                                        font-size: 13px;
+                                                        color: P.muted;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 120px;
+                                                    clip: true;
+                                                    Text {
+                                                        width: 100%;
+                                                        height: 100%;
+                                                        text: p.exit-ip;
+                                                        font-family: "Segoe UI";
+                                                        font-size: 13px;
+                                                        color: P.text-soft;
+                                                        vertical-alignment: center;
+                                                        overflow: elide;
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    width: 34px;
+                                                    CopyIconBtn {
+                                                        x: (parent.width - self.width) / 2;
+                                                        y: (parent.height - self.height) / 2;
+                                                        tip: @tr("Copy port address");
+                                                        clicked => { root.port-copy(i); }
+                                                        hovered(t) => { root.show-hint(t); }
+                                                        unhovered(t) => { root.hide-hint(t); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Общие (settings-page == 1)
+                    if root.settings-page == 1: ScrollView {
+                        VerticalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            padding-top: 16px;
+                            padding-bottom: 20px;
+                            spacing: 20px;
+                            max-width: 760px;
+                            alignment: start;
+
+                            Text {
+                                text: @tr("General");
+                                font-size: 18px;
+                                font-weight: 600;
+                                color: P.text;
+                            }
+
+                            // Секция ЯЗЫК. Названия языков — на своём языке, без перевода.
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: P.line;
+                                border-radius: 8px;
+
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 10px;
+                                    padding-bottom: 10px;
+                                    spacing: 12px;
+
+                                    Text {
+                                        text: @tr("Language");
+                                        font-size: 13.5px;
+                                        color: P.text;
+                                        horizontal-stretch: 1;
+                                        vertical-alignment: center;
+                                    }
+
+                                    Rectangle {
+                                        height: 30px;
+                                        width: lang-row.preferred-width + 2px;
+                                        horizontal-stretch: 0;
+                                        border-radius: 6px;
+                                        border-width: 1px;
+                                        border-color: P.border;
+                                        clip: true;
+
+                                        lang-row := HorizontalLayout {
+                                            for opt[i] in [@tr("As in Windows"), "English", "Русский"]: Rectangle {
+                                                horizontal-stretch: 0;
+                                                width: lang-lbl.preferred-width + 24px;
+                                                background: root.language == i
+                                                    ? P.seg-active
+                                                    : (lang-ta.has-hover ? #1d2026 : transparent);
+
+                                                // Разделитель слева от второй и третьей кнопок.
+                                                if i > 0: Rectangle { x: 0; width: 1px; height: parent.height; background: P.border; }
+
+                                                lang-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.set-language(i); }
+                                                }
+
+                                                lang-lbl := Text {
+                                                    text: opt;
+                                                    font-size: 13px;
+                                                    color: root.language == i ? P.text : P.muted;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Секция ЗАПУСК
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: P.line;
+                                border-radius: 8px;
+
+                                VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: @tr("STARTUP");
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.8px;
+                                        color: P.dim;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 36px;
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: @tr("Start at Windows sign-in");
+                                            font-size: 13.5px;
+                                            color: P.text;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ToggleSwitch {
+                                            checked: root.autostart;
+                                            y: (parent.height - self.height) / 2;
+                                            toggled => { root.set-autostart(!root.autostart); }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: P.row-line; }
+
+                                    HorizontalLayout {
+                                        height: 38px;
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: @tr("On startup");
+                                            font-size: 13.5px;
+                                            color: P.text;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Rectangle {
+                                            height: 30px;
+                                            width: on-start-row.preferred-width + 2px;
+                                            horizontal-stretch: 0;
+                                            y: (parent.height - self.height) / 2;
+                                            border-radius: 6px;
+                                            border-width: 1px;
+                                            border-color: P.border;
+                                            clip: true;
+
+                                            on-start-row := HorizontalLayout {
+                                                Rectangle {
+                                                    width: max(os0-lbl.preferred-width, os1-lbl.preferred-width) + 24px;
+                                                    horizontal-stretch: 0;
+                                                    background: root.on-start == 0
+                                                        ? P.seg-active
+                                                        : (os0-ta.has-hover ? #1d2026 : transparent);
+
+                                                    os0-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.set-on-start(0); }
+                                                    }
+
+                                                    os0-lbl := Text {
+                                                        text: @tr("Turn on immediately");
+                                                        font-size: 13px;
+                                                        color: root.on-start == 0 ? P.text : P.muted;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                Rectangle { width: 1px; background: P.border; }
+
+                                                Rectangle {
+                                                    width: max(os0-lbl.preferred-width, os1-lbl.preferred-width) + 24px;
+                                                    horizontal-stretch: 0;
+                                                    background: root.on-start == 1
+                                                        ? P.seg-active
+                                                        : (os1-ta.has-hover ? #1d2026 : transparent);
+
+                                                    os1-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.set-on-start(1); }
+                                                    }
+
+                                                    os1-lbl := Text {
+                                                        text: @tr("Wait for click");
+                                                        font-size: 13px;
+                                                        color: root.on-start == 1 ? P.text : P.muted;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Rectangle { height: 1px; background: P.row-line; }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        padding-top: 4px;
+
+                                        Text {
+                                            text: @tr("Startup mode");
+                                            font-size: 13.5px;
+                                            color: P.text;
+                                            horizontal-stretch: 1;
+                                        }
+
+                                        VerticalLayout {
+                                            min-width: 220px;
+                                            spacing: 6px;
+
+                                            for sm in [
+                                                { val: -1, label: @tr("Last used") },
+                                                { val: 0, label: @tr("Ports only") },
+                                                { val: 1, label: @tr("All except exclusions") },
+                                                { val: 2, label: @tr("Ports and apps") },
+                                                { val: 3, label: @tr("All via VPN") },
+                                            ]: RadioOption {
+                                                label: sm.label;
+                                                selected: root.start-mode == sm.val;
+                                                clicked => { root.set-start-mode(sm.val); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Секция ОБНОВЛЕНИЯ: одна кнопка ставит всё новое (Xray и саму программу).
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: root.update-available ? #2f4f86 : P.line;
+                                border-radius: 8px;
+
+                                VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: @tr("UPDATES");
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.8px;
+                                        color: P.dim;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 12px;
+
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            alignment: center;
+                                            spacing: 8px;
+
+                                            for row in [
+                                                { name: "Shuntway", version: root.app-version, status: root.app-status },
+                                                { name: "Xray", version: root.xray-version, status: root.xray-status },
+                                            ]: HorizontalLayout {
+                                                spacing: 6px;
+                                                alignment: start;
+                                                Text {
+                                                    text: row.name;
+                                                    font-size: 13.5px;
+                                                    color: P.text;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: row.version;
+                                                    font-family: "Segoe UI";
+                                                    font-size: 13px;
+                                                    color: P.text;
+                                                    vertical-alignment: center;
+                                                }
+                                                if row.status != "": Text {
+                                                    text: "· " + row.status;
+                                                    font-size: 12px;
+                                                    color: P.dim;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                        }
+
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            y: (parent.height - self.height) / 2;
+
+                                            AppButton {
+                                                text: @tr("Check for updates");
+                                                primary: root.update-available;
+                                                btn-height: 32px;
+                                                clicked => { root.check-updates(); }
+                                            }
+
+                                            if root.xray-previous != "": AppButton {
+                                                text: @tr("Roll back Xray to {}", root.xray-previous);
+                                                ghost: true;
+                                                btn-height: 32px;
+                                                clicked => { root.xray-rollback(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Секция ЗАЩИТА ОТ УТЕЧЕК — только по кнопке, отдельно от режимов
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: root.firewall ? #6a4028 : P.line;
+                                border-radius: 8px;
+
+                                VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 8px;
+
+                                    Text {
+                                        text: @tr("LEAK PROTECTION");
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.8px;
+                                        color: P.dim;
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 36px;
+                                        spacing: 12px;
+
+                                        Text {
+                                            text: root.firewall ? @tr("On: internet via Xray only") : @tr("Internet via Xray only");
+                                            font-size: 13.5px;
+                                            color: root.firewall ? P.warn-text : P.text;
+                                            horizontal-stretch: 1;
+                                            vertical-alignment: center;
+                                        }
+
+                                        ToggleSwitch {
+                                            checked: root.firewall;
+                                            y: (parent.height - self.height) / 2;
+                                            toggled => { root.set-firewall(!root.firewall); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: @tr("Windows filters (WFP): if Xray crashes, \"Off\" is clicked, or the app is closed, internet is blocked until you turn protection off here. Local network still works. With protection on, choose an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct.");
+                                        font-size: 12px;
+                                        color: P.dim;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+
+                            // Секция КОПИЯ НАСТРОЕК
+                            Rectangle {
+                                border-width: 1px;
+                                border-color: P.line;
+                                border-radius: 8px;
+
+                                VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 14px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: @tr("SETTINGS BACKUP");
+                                        font-size: 11px;
+                                        font-weight: 600;
+                                        letter-spacing: 0.8px;
+                                        color: P.dim;
+                                    }
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        alignment: start;
+
+                                        AppButton {
+                                            text: @tr("Save to file…");
+                                            btn-height: 32px;
+                                            clicked => { root.export-settings(); }
+                                        }
+
+                                        AppButton {
+                                            text: @tr("Load from file…");
+                                            btn-height: 32px;
+                                            clicked => { root.import-settings(); }
+                                        }
+                                    }
+
+                                    Text {
+                                        text: @tr("The file stores proxy passwords in plain text");
+                                        font-size: 12px;
+                                        color: P.warn-text;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ── Журнал (settings-page == 2)
+                    if root.settings-page == 2: VerticalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 16px;
+                        padding-bottom: 16px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Text {
+                                text: @tr("Log");
+                                font-size: 18px;
+                                font-weight: 600;
+                                color: P.text;
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                            }
+                            AppButton {
+                                text: @tr("Copy");
+                                btn-height: 32px;
+                                clicked => { root.log-copy(); }
+                            }
+                            AppButton {
+                                text: @tr("Clear");
+                                ghost: true;
+                                btn-height: 32px;
+                                clicked => { root.log-clear(); }
+                            }
+                        }
+
+                        Rectangle {
+                            vertical-stretch: 1;
+                            border-width: 1px;
+                            border-color: P.line;
+                            border-radius: 8px;
+                            background: P.log-bg;
+                            clip: true;
+
+                            if root.log.length == 0: Text {
+                                x: 14px;
+                                y: 12px;
+                                text: @tr("Log is empty");
+                                font-family: "Segoe UI";
+                                font-size: 13px;
+                                color: P.dim2;
+                            }
+
+                            ListView {
+                                for l in root.log: Rectangle {
+                                    height: 24px;
+                                    clip: true;
+
+                                    Rectangle { y: parent.height - 1px; height: 1px; background: #191b1f; }
+
+                                    HorizontalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        spacing: 14px;
+
+                                        Text {
+                                            text: l.time;
+                                            font-family: "Segoe UI";
+                                            font-size: 13px;
+                                            color: P.dim2;
+                                            width: 66px;
+                                            vertical-alignment: center;
+                                        }
+
+                                        Text {
+                                            text: l.text;
+                                            font-family: "Segoe UI";
+                                            font-size: 13px;
+                                            color: l.bad ? P.warn-text : #d5d8dc;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+    }
+
+    // ── Всплывающая плашка: сообщение (или подсказка при наведении) — поверх, разметку не сдвигает.
+    if root.message != "" || root.hover-hint != "": Rectangle {
+        width: min(toast-txt.preferred-width + 32px, root.width - 40px);
+        height: toast-txt.preferred-height + 18px;
+        x: (root.width - self.width) / 2;
+        y: root.height - self.height - 18px;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: root.message == "" ? P.border : (root.message-bad ? #6a4028 : #27543c);
+        background: root.message == "" ? #1d2026 : (root.message-bad ? #2e1f1a : #182b22);
+        drop-shadow-blur: 12px;
+        drop-shadow-color: #00000080;
+        toast-txt := Text {
+            x: 16px;
+            width: parent.width - 32px;
+            text: root.message != "" ? root.message : root.hover-hint;
+            font-size: 13px;
+            color: root.message == "" ? P.muted : (root.message-bad ? P.warn-text : P.ok-text);
+            wrap: word-wrap;
+            vertical-alignment: center;
+        }
+    }
+
+    // ══ Модальный слой диалогов (dialog 1..7) ═══════════════════════════════
+    if root.dialog != 0: Rectangle {
+        background: #0e0f11cc;
+
+        // Клик по фону закрывает диалог и перехватывает события
+        TouchArea {
+            clicked => { root.close-dialog(); }
+        }
+
+        // ── Диалог 1: Вставить список
+        if root.dialog == 1: Rectangle {
+            width: 500px;
+            height: min(d1-col.preferred-height, parent.height - 32px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d1-col := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    text: @tr("Paste list");
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: P.text;
+                }
+
+                TextEdit {
+                    height: 180px;
+                    font-size: 13px;
+                    text <=> root.paste-text;
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    Text {
+                        text: @tr("Type without prefix");
+                        font-size: 12px;
+                        color: P.dim;
+                        vertical-alignment: center;
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Rectangle {
+                        height: 30px;
+                        width: pt-row.preferred-width + 2px;
+                        horizontal-stretch: 0;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: P.border;
+                        clip: true;
+
+                        pt-row := HorizontalLayout {
+                            for pt[i] in [@tr("Not set"), "HTTP", "SOCKS5"]: HorizontalLayout {
+                                if i > 0: Rectangle { width: 1px; background: P.border; }
+                                Rectangle {
+                                    width: ptl.preferred-width + 20px;
+                                    horizontal-stretch: 0;
+                                    background: root.paste-type == i
+                                        ? P.seg-active
+                                        : (pt-ta.has-hover ? #23262b : transparent);
+
+                                    pt-ta := TouchArea {
+                                        mouse-cursor: pointer;
+                                        clicked => { root.paste-type = i; }
+                                    }
+
+                                    ptl := Text {
+                                        text: pt;
+                                        font-size: 12px;
+                                        color: root.paste-type == i ? P.text : P.muted;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.paste-error != "": Text {
+                    text: root.paste-error;
+                    font-size: 12px;
+                    color: P.warn-text;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: @tr("Add"); primary: true; clicked => { root.paste-ok(); } }
+                }
+            }
+        }
+
+        // ── Диалог 2: Порт
+        if root.dialog == 2: Rectangle {
+            width: 500px;
+            height: min(d2-col.preferred-height, parent.height - 32px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d2-col := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    height: 24px;
+                    text: root.port-title != "" ? root.port-title : (root.port-is-new ? @tr("New port") : @tr("Edit port"));
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: P.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        alignment: stretch;
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 6px;
+                            Text { text: @tr("Address"); font-size: 12px; color: P.dim; }
+                            LineEdit {
+                                height: 34px;
+                                min-width: 0px;
+                                font-size: 13px;
+                                text <=> root.port-listen;
+                            }
+                        }
+
+                        Text {
+                            text: ":";
+                            width: 8px;
+                            horizontal-alignment: center;
+                            color: P.dim;
+                            vertical-alignment: bottom;
+                            height: 54px;
+                        }
+
+                        VerticalLayout {
+                            width: 110px;
+                            horizontal-stretch: 0;
+                            spacing: 6px;
+                            Text { text: @tr("Port"); font-size: 12px; color: P.dim; }
+                            LineEdit {
+                                width: 110px;
+                                height: 34px;
+                                font-size: 13px;
+                                text <=> root.port-number;
+                                edited(t) => { root.port-number-edited(t); }
+                            }
+                        }
+                    }
+
+                    if root.port-status != "": Text {
+                        text: root.port-status;
+                        font-size: 12px;
+                        color: root.port-status-ok ? P.ok-text : P.warn-text;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("Name"); font-size: 12px; color: P.dim; }
+                    Field {
+                        height: 34px;
+                        hint: @tr("e.g., Brave");
+                        text <=> root.port-name;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Text { text: @tr("Proxy"); font-size: 12px; color: P.dim; }
+                    TargetPicker {
+                        targets: root.targets;
+                        search <=> root.target-search;
+                        selected-key <=> root.target-key;
+                        list-height: 200px;
+                        search-edited(t) => { root.target-search-edited(t); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton {
+                        text: root.port-is-new ? @tr("Create and copy") : @tr("Save");
+                        primary: true;
+                        clicked => { root.port-ok(); }
+                    }
+                }
+            }
+        }
+
+        // ── Диалог 3: Текст (новая группа / переименовать)
+        if root.dialog == 3: Rectangle {
+            width: 420px;
+            height: d3-col.preferred-height;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d3-col := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    height: 24px;
+                    text: root.text-title != "" ? root.text-title : @tr("Name");
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: P.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                LineEdit {
+                    height: 34px;
+                    text <=> root.text-value;
+                    accepted => { root.text-ok(); }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: @tr("Save"); primary: true; clicked => { root.text-ok(); } }
+                }
+            }
+        }
+
+        // ── Диалог 4: Выбор «через»
+        if root.dialog == 4: Rectangle {
+            width: 500px;
+            height: min(d4-col.preferred-height, parent.height - 32px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d4-col := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    height: 24px;
+                    text: root.pick-title != "" ? root.pick-title : @tr("Selection");
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: P.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                if root.pick-note != "": Text {
+                    text: root.pick-note;
+                    font-size: 13px;
+                    color: P.dim;
+                    wrap: word-wrap;
+                }
+
+                TargetPicker {
+                    targets: root.targets;
+                    search <=> root.target-search;
+                    selected-key <=> root.target-key;
+                    list-height: 260px;
+                    search-edited(t) => { root.target-search-edited(t); }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: @tr("Select"); primary: true; clicked => { root.pick-ok(); } }
+                }
+            }
+        }
+
+        // ── Диалог 5: Программа
+        if root.dialog == 5: Rectangle {
+            width: 560px;
+            height: min(740px, parent.height - 28px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+            clip: true;
+
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 20px;
+                spacing: 12px;
+
+                // Шапка диалога
+                HorizontalLayout {
+                    height: 28px;
+                    spacing: 8px;
+
+                    Text {
+                        text: root.prog-title != "" ? root.prog-title : @tr("New app");
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: P.text;
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+
+                    Rectangle {
+                        height: 28px;
+                        width: pw-row.preferred-width + 20px;
+                        horizontal-stretch: 0;
+                        border-radius: 6px;
+                        border-width: 1px;
+                        border-color: P.border;
+                        background: pw-ta.has-hover ? #23262b : transparent;
+
+                        pw-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.pick-window(); }
+                        }
+
+                        pw-row := HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 6px;
+
+                            SvgIcon {
+                                d: "M12 5a7 7 0 1 0 0.01 0z M12 2v4 M12 18v4 M2 12h4 M18 12h4";
+                                ink: P.text;
+                                width: 14px;
+                                height: 14px;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: @tr("Pick window");
+                                font-size: 12px;
+                                color: P.text;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    AppButton {
+                        text: @tr("Browse…");
+                        ghost: true;
+                        btn-height: 28px;
+                        font-sz: 12px;
+                        clicked => { root.browse-exe(); }
+                    }
+                }
+
+                // Прокручиваемая середина (чтобы на 900x600 кнопки не уезжали за экран)
+                ScrollView {
+                    vertical-stretch: 1;
+
+                    VerticalLayout {
+                        spacing: 12px;
+
+                        // Запущенные процессы
+                        VerticalLayout {
+                            spacing: 8px;
+
+                            Field {
+                                height: 34px;
+                                hint: @tr("Search running apps");
+                                text <=> root.proc-search;
+                                edited(t) => { root.proc-search-edited(t); }
+                            }
+
+                            Rectangle {
+                                height: 156px;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: P.list-border;
+                                background: P.list-bg;
+                                clip: true;
+
+                                if root.procs.length == 0: Text {
+                                    text: @tr("No running apps");
+                                    font-size: 13px;
+                                    color: P.dim;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                ListView {
+                                    for p[i] in root.procs: Rectangle {
+                                        height: 36px;
+                                        clip: true;
+                                        background: p.selected
+                                            ? P.row-sel
+                                            : p.kind == 1
+                                                ? P.row-child
+                                                : (proc-ta.has-hover ? #1c222d : transparent);
+
+                                        Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+
+                                        proc-ta := TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.proc-select(p.index); }
+                                        }
+
+                                        HorizontalLayout {
+                                            padding-left: p.kind == 1 ? 32px : 10px;
+                                            padding-right: 10px;
+                                            spacing: 8px;
+
+                                            if p.kind == 0: Rectangle {
+                                                width: 16px;
+                                                TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => { root.proc-toggle(p.index); }
+                                                }
+                                                Text {
+                                                    text: p.open ? "▾" : "▸";
+                                                    font-size: 11px;
+                                                    color: P.dim;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+
+                                            Text {
+                                                text: p.name;
+                                                font-family: "Segoe UI";
+                                                font-size: p.kind == 1 ? 12.5px : 13px;
+                                                font-weight: p.kind == 0 ? 500 : 400;
+                                                color: p.kind == 1
+                                                    ? (p.shared ? P.dim2 : P.text-soft)
+                                                    : P.text;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                                overflow: elide;
+                                            }
+
+                                            if p.hint != "": Text {
+                                                text: p.hint;
+                                                font-size: 12px;
+                                                color: P.dim;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Корень программы (хлебные крошки)
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("App root"); font-size: 12px; color: P.dim; }
+
+                            ScrollView {
+                                height: 32px;
+                                HorizontalLayout {
+                                    spacing: 2px;
+                                    alignment: start;
+
+                                    for c[i] in root.crumbs: HorizontalLayout {
+                                        spacing: 2px;
+
+                                        Rectangle {
+                                            height: 26px;
+                                            min-width: cr-lbl.preferred-width + 12px;
+                                            border-radius: 5px;
+                                            background: c.selected
+                                                ? P.accent
+                                                : c.last
+                                                    ? transparent
+                                                    : (cr-ta.has-hover ? #2d3138 : P.nav-active);
+
+                                            cr-ta := TouchArea {
+                                                enabled: !c.last;
+                                                mouse-cursor: c.last ? default : pointer;
+                                                clicked => { root.crumb-select(i); }
+                                            }
+
+                                            cr-lbl := Text {
+                                                text: c.label;
+                                                font-family: "Segoe UI";
+                                                font-size: 12px;
+                                                font-weight: c.selected ? 600 : 400;
+                                                color: c.selected ? #ffffff : c.last ? P.dim : P.text-soft;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        if !c.last: Rectangle {
+                                            width: 12px;
+                                            SvgIcon {
+                                                d: "M9 6l6 6-6 6";
+                                                width: 12px;
+                                                height: 12px;
+                                                ink: #6f757d;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Что ловится
+                        VerticalLayout {
+                            spacing: 6px;
+
+                            HorizontalLayout {
+                                Text {
+                                    text: @tr("Captured files");
+                                    font-size: 12px;
+                                    color: P.dim;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                }
+                                AppButton {
+                                    text: @tr("+ File");
+                                    ghost: true;
+                                    btn-height: 26px;
+                                    font-sz: 12px;
+                                    clicked => { root.add-file(); }
+                                }
+                            }
+
+                            Rectangle {
+                                height: min(max(root.caught.length * 34px, 34px), 106px);
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: P.list-border;
+                                background: P.list-bg;
+                                clip: true;
+
+                                ScrollView {
+                                    VerticalLayout {
+                                        for w[i] in root.caught: Rectangle {
+                                            min-height: 34px;
+                                            Rectangle { y: 0; visible: i > 0; height: 1px; background: P.row-line; }
+
+                                            HorizontalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 8px;
+
+                                                Text {
+                                                    text: w.path;
+                                                    font-family: "Segoe UI";
+                                                    font-size: 13px;
+                                                    color: w.shared && !w.added ? P.dim2 : P.text;
+                                                    horizontal-stretch: 1;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                }
+
+                                                if w.hint != "": Text {
+                                                    text: w.hint;
+                                                    font-size: 12px;
+                                                    color: w.shared && !w.added ? P.warn-text : P.dim;
+                                                    vertical-alignment: center;
+                                                }
+
+                                                if w.shared && !w.added: Rectangle {
+                                                    height: 22px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    min-width: ca-lbl.preferred-width + 14px;
+                                                    border-radius: 4px;
+                                                    border-width: 1px;
+                                                    border-color: #6a4028;
+                                                    background: ca-ta.has-hover ? #3b261c : #2a1d17;
+
+                                                    ca-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.caught-add(i); }
+                                                    }
+
+                                                    ca-lbl := Text {
+                                                        text: @tr("Add");
+                                                        font-size: 11.5px;
+                                                        color: P.warn-text;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+
+                                                if w.added: Rectangle {
+                                                    width: 22px;
+                                                    height: 22px;
+                                                    y: (parent.height - self.height) / 2;
+                                                    border-radius: 4px;
+                                                    background: cr-rm-ta.has-hover ? P.seg-active : transparent;
+
+                                                    cr-rm-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.caught-remove(i); }
+                                                    }
+
+                                                    Text {
+                                                        text: "×";
+                                                        font-size: 14px;
+                                                        color: P.dim;
+                                                        horizontal-alignment: center;
+                                                        vertical-alignment: center;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Через
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("Via"); font-size: 12px; color: P.dim; }
+                            TargetPicker {
+                                targets: root.targets;
+                                search <=> root.target-search;
+                                selected-key <=> root.target-key;
+                                list-height: 145px;
+                                search-edited(t) => { root.target-search-edited(t); }
+                            }
+                            if root.prog-warning != "": Text {
+                                text: root.prog-warning;
+                                font-size: 12px;
+                                color: P.warn-text;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: root.prog-title == @tr("Edit app") ? @tr("Save") : @tr("Add"); primary: true; clicked => { root.prog-ok(); } }
+                }
+            }
+        }
+
+        // ── Диалог 6: Сайт
+        if root.dialog == 6: Rectangle {
+            width: 500px;
+            height: min(d6-col.preferred-height, parent.height - 32px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d6-col := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    height: 24px;
+                    text: root.site-title != "" ? root.site-title : @tr("New site");
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: P.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("Site"); font-size: 12px; color: P.dim; }
+                    Field {
+                        height: 34px;
+                        hint: @tr("e.g., github.com");
+                        text <=> root.site-domain;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("More domains"); font-size: 12px; color: P.dim; }
+                    TextEdit {
+                        height: 76px;
+                        font-size: 13px;
+                        text <=> root.site-extra;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Text { text: @tr("Via"); font-size: 12px; color: P.dim; }
+                    TargetPicker {
+                        targets: root.targets;
+                        search <=> root.target-search;
+                        selected-key <=> root.target-key;
+                        list-height: 170px;
+                        search-edited(t) => { root.target-search-edited(t); }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: @tr("Save"); primary: true; clicked => { root.site-ok(); } }
+                }
+            }
+        }
+
+        // ── Диалог 8: Изменить прокси
+        if root.dialog == 8: Rectangle {
+            width: 500px;
+            height: min(d8-col.preferred-height, parent.height - 32px);
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d8-col := VerticalLayout {
+                padding: 20px;
+                spacing: 14px;
+
+                Text {
+                    height: 24px;
+                    text: @tr("Edit proxy");
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: P.text;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+                    Text { text: @tr("Name"); font-size: 12px; color: P.dim; }
+                    Field { hint: @tr("empty — address"); text <=> root.pe-name; }
+                }
+
+                if !root.pe-vless: VerticalLayout {
+                    spacing: 14px;
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("Type"); font-size: 12px; color: P.dim; }
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                height: 30px;
+                                width: pe-row.preferred-width + 2px;
+                                horizontal-stretch: 0;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: P.border;
+                                clip: true;
+
+                                pe-row := HorizontalLayout {
+                                    for t[i] in ["HTTP", "HTTPS", "SOCKS5"]: HorizontalLayout {
+                                        if i > 0: Rectangle { width: 1px; background: P.border; }
+                                        Rectangle {
+                                            width: pel.preferred-width + 20px;
+                                            horizontal-stretch: 0;
+                                            background: root.pe-type == i ? P.seg-active : (pe-ta.has-hover ? #23262b : transparent);
+                                            pe-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.pe-type = i; }
+                                            }
+                                            pel := Text {
+                                                text: t;
+                                                font-size: 12px;
+                                                color: root.pe-type == i ? P.text : P.muted;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("Address"); font-size: 12px; color: P.dim; }
+                            Field { hint: @tr("IP or domain"); text <=> root.pe-address; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            width: 110px;
+                            Text { text: @tr("Port"); font-size: 12px; color: P.dim; }
+                            Field { hint: "8000"; text <=> root.pe-port; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("Username"); font-size: 12px; color: P.dim; }
+                            Field { hint: @tr("none"); text <=> root.pe-user; }
+                        }
+                        VerticalLayout {
+                            spacing: 6px;
+                            Text { text: @tr("Password"); font-size: 12px; color: P.dim; }
+                            Field { hint: @tr("none"); text <=> root.pe-pass; }
+                        }
+                    }
+                }
+
+                if root.pe-vless: VerticalLayout {
+                    spacing: 14px;
+
+                    Text {
+                        text: root.pe-summary;
+                        font-size: 13px;
+                        color: P.muted;
+                        wrap: word-wrap;
+                    }
+
+                    VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("New link — address, key, TCP or XHTTP, and Vision are taken from it"); font-size: 12px; color: P.dim; wrap: word-wrap; }
+                        Field {
+                            hint: @tr("vless://…   empty — keep as is");
+                            text <=> root.pe-link;
+                            edited(t) => { root.pe-link-edited(t); }
+                        }
+                    }
+
+                    if root.pe-network == "tcp": VerticalLayout {
+                        spacing: 6px;
+                        HorizontalLayout {
+                            spacing: 10px;
+                            alignment: start;
+                            ToggleSwitch {
+                                checked: root.pe-mux;
+                                toggled => { root.pe-mux = !root.pe-mux; }
+                            }
+                            Text { text: "Mux"; font-size: 13px; color: P.text; vertical-alignment: center; }
+                        }
+                        Text {
+                            text: root.pe-vision
+                                ? @tr("Mux instead of Vision: the server needs a client without flow.")
+                                : @tr("Multiple connections inside one — sites open faster.");
+                            font-size: 12px;
+                            color: P.dim;
+                            wrap: word-wrap;
+                        }
+                    }
+
+                    if root.pe-network == "xhttp": VerticalLayout {
+                        spacing: 6px;
+                        Text { text: @tr("XHTTP mode"); font-size: 12px; color: P.dim; }
+                        HorizontalLayout {
+                            alignment: start;
+                            Rectangle {
+                                height: 30px;
+                                width: xm-row.preferred-width + 2px;
+                                horizontal-stretch: 0;
+                                border-radius: 6px;
+                                border-width: 1px;
+                                border-color: P.border;
+                                clip: true;
+
+                                xm-row := HorizontalLayout {
+                                    for t[i] in ["auto", "packet-up", "stream-up", "stream-one"]: HorizontalLayout {
+                                        if i > 0: Rectangle { width: 1px; background: P.border; }
+                                        Rectangle {
+                                            width: xml.preferred-width + 20px;
+                                            horizontal-stretch: 0;
+                                            background: root.pe-xmode == i ? P.seg-active : (xm-ta.has-hover ? #23262b : transparent);
+                                            xm-ta := TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.pe-xmode = i; }
+                                            }
+                                            xml := Text {
+                                                text: t;
+                                                font-size: 12px;
+                                                color: root.pe-xmode == i ? P.text : P.muted;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.pe-error != "": Text {
+                    text: root.pe-error;
+                    font-size: 12px;
+                    color: P.warn-text;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: @tr("Save"); primary: true; clicked => { root.proxy-edit-ok(); } }
+                }
+            }
+        }
+
+        // ── Диалог 7: Подтверждение
+        if root.dialog == 7: Rectangle {
+            width: 420px;
+            height: d7-col.preferred-height;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: P.border;
+            background: P.card;
+
+            TouchArea { }
+
+            d7-col := VerticalLayout {
+                padding: 20px;
+                spacing: 16px;
+
+                Text {
+                    text: root.confirm-text;
+                    font-size: 14px;
+                    color: P.text;
+                    wrap: word-wrap;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+
+                    AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
+                    AppButton { text: @tr("Confirm"); primary: true; clicked => { root.confirm-ok(); } }
+                }
+            }
+        }
+    }
+}

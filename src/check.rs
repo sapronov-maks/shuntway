@@ -1,0 +1,391 @@
+//! Проверки: прокси напрямую (без Xray — работает и при выключенном приложении) и порты.
+//! Прокси: один запрос `https://www.cloudflare.com/cdn-cgi/trace` через прокси (туннель CONNECT / SOCKS5 — свой,
+//! логин и пароль — как есть; TLS — rustls, как у ureq) → отклик, выходной IP (`ip=`), страна (`loc=`).
+//! Cloudflare видит выходной IP прокси, не пользователя. Ничего не делается в фоне — только по кнопке.
+
+use crate::model::{Check, ProxyKind};
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
+
+/// `https://www.cloudflare.com/cdn-cgi/trace`.
+pub const TRACE_HOST: &str = "www.cloudflare.com";
+const TRACE_PATH: &str = "/cdn-cgi/trace";
+const TIMEOUT: Duration = Duration::from_secs(8);
+/// Одновременно проверяем не больше стольких прокси («Проверить все» на 500 — порциями).
+pub const PARALLEL: usize = 20;
+
+/// `ip=…` и `loc=…` из ответа Cloudflare.
+pub fn parse_trace(body: &str) -> (String, String) {
+    let get = |k: &str| body.lines().find_map(|l| l.strip_prefix(k)).unwrap_or("").trim().to_string();
+    (get("ip="), get("loc=").to_ascii_uppercase())
+}
+
+fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|_| tf!("host {host} not found", "адрес {host} не найден"))?.collect();
+    let mut last = String::from(t!("no addresses", "нет адресов"));
+    for a in addrs {
+        match TcpStream::connect_timeout(&a, TIMEOUT) {
+            Ok(s) => {
+                let _ = s.set_read_timeout(Some(TIMEOUT));
+                let _ = s.set_write_timeout(Some(TIMEOUT));
+                return Ok(s);
+            }
+            Err(e) => last = short_err(&e.to_string()),
+        }
+    }
+    Err(last)
+}
+
+fn read_response(s: &mut impl Read) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                // Ответ trace короткий: хватает строк loc= и warp= (или конца ответа).
+                if (text.contains("\nloc=") && text.contains("\nwarp=")) || buf.len() > 64 * 1024 {
+                    break;
+                }
+            }
+            Err(e) if buf.is_empty() => return Err(short_err(&e.to_string())),
+            Err(_) => break,
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text.split_whitespace().nth(1).unwrap_or("").to_string();
+    match status.as_str() {
+        "200" => Ok(text),
+        "407" => Err(t!("invalid username or password", "неверный логин или пароль").into()),
+        "" => Err(t!("proxy closed connection", "прокси закрыл соединение").into()),
+        other => Err(tf!("response {other}", "ответ {other}")),
+    }
+}
+
+/// HTTPS-запрос к Cloudflare поверх уже открытого туннеля (корни сертификатов — встроенные, как у ureq).
+fn https_get(stream: TcpStream) -> Result<String, String> {
+    use std::sync::{Arc, OnceLock};
+    static CFG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    let cfg = CFG
+        .get_or_init(|| {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            Arc::new(
+                rustls::ClientConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .expect("TLS")
+                    .with_root_certificates(roots)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone();
+    let name = rustls::pki_types::ServerName::try_from(TRACE_HOST).map_err(|e| e.to_string())?.to_owned();
+    let conn = rustls::ClientConnection::new(cfg, name).map_err(|e| format!("TLS: {e}"))?;
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let req = format!("GET {TRACE_PATH} HTTP/1.1\r\nHost: {TRACE_HOST}\r\nUser-Agent: curl/8\r\nAccept: */*\r\nConnection: close\r\n\r\n");
+    tls.write_all(req.as_bytes()).map_err(|e| format!("TLS: {}", short_err(&e.to_string())))?;
+    read_response(&mut tls)
+}
+
+/// Через HTTP-прокси: CONNECT с логином и паролем как есть, дальше HTTPS.
+fn via_http(host: &str, port: u16, user: &str, pass: &str) -> Result<String, String> {
+    use base64::Engine;
+    let mut s = connect(host, port)?;
+    let mut req = format!("CONNECT {TRACE_HOST}:443 HTTP/1.1\r\nHost: {TRACE_HOST}:443\r\n");
+    if !user.is_empty() {
+        let b = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {b}\r\n"));
+    }
+    req.push_str("\r\n");
+    s.write_all(req.as_bytes()).map_err(|e| short_err(&e.to_string()))?;
+    // Ответ на CONNECT — до пустой строки, побайтно (дальше пойдёт TLS).
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut b) {
+            Ok(1) => head.push(b[0]),
+            Ok(_) => return Err(t!("proxy closed connection", "прокси закрыл соединение").into()),
+            Err(e) => return Err(short_err(&e.to_string())),
+        }
+        if head.len() > 8192 {
+            return Err(t!("unexpected proxy response", "непонятный ответ прокси").into());
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    match text.split_whitespace().nth(1).unwrap_or("") {
+        "200" => https_get(s),
+        "407" => Err(t!("invalid username or password", "неверный логин или пароль").into()),
+        "403" => Err(t!("proxy denied connection", "прокси запретил соединение").into()),
+        other => Err(tf!("proxy returned {other}", "прокси ответил {other}")),
+    }
+}
+
+/// Через SOCKS5: логин/пароль (RFC 1929), адрес — доменом (разрешает сам прокси).
+fn via_socks(host: &str, port: u16, user: &str, pass: &str) -> Result<String, String> {
+    let mut s = connect(host, port)?;
+    let io = |e: std::io::Error| short_err(&e.to_string());
+    let methods: &[u8] = if user.is_empty() { &[5, 1, 0] } else { &[5, 2, 0, 2] };
+    s.write_all(methods).map_err(io)?;
+    let mut r = [0u8; 2];
+    s.read_exact(&mut r).map_err(io)?;
+    match r[1] {
+        0 => {}
+        2 => {
+            let (u, p) = (user.as_bytes(), pass.as_bytes());
+            if u.len() > 255 || p.len() > 255 {
+                return Err(t!("username or password longer than 255", "логин или пароль длиннее 255").into());
+            }
+            let mut m = vec![1, u.len() as u8];
+            m.extend_from_slice(u);
+            m.push(p.len() as u8);
+            m.extend_from_slice(p);
+            s.write_all(&m).map_err(io)?;
+            s.read_exact(&mut r).map_err(io)?;
+            if r[1] != 0 {
+                return Err(t!("invalid username or password", "неверный логин или пароль").into());
+            }
+        }
+        0xff => return Err(if user.is_empty() { t!("proxy requires username and password", "прокси требует логин и пароль").into() } else { t!("proxy rejected auth method", "прокси не принял способ входа").into() }),
+        _ => return Err(t!("unexpected SOCKS5 response", "непонятный ответ SOCKS5").into()),
+    }
+    let h = TRACE_HOST.as_bytes();
+    let mut req = vec![5, 1, 0, 3, h.len() as u8];
+    req.extend_from_slice(h);
+    req.extend_from_slice(&443u16.to_be_bytes());
+    s.write_all(&req).map_err(io)?;
+    let mut head = [0u8; 4];
+    s.read_exact(&mut head).map_err(io)?;
+    if head[1] != 0 {
+        return Err(match head[1] {
+            2 => t!("proxy denied connection", "прокси запретил соединение").into(),
+            3 | 4 => t!("network unreachable from proxy", "сеть недоступна с прокси").into(),
+            5 => t!("connection refused", "соединение отклонено").into(),
+            n => tf!("SOCKS5: error {n}", "SOCKS5: ошибка {n}"),
+        });
+    }
+    let skip = match head[3] {
+        1 => 4 + 2,
+        4 => 16 + 2,
+        3 => {
+            let mut l = [0u8; 1];
+            s.read_exact(&mut l).map_err(io)?;
+            l[0] as usize + 2
+        }
+        _ => return Err(t!("unexpected SOCKS5 response", "непонятный ответ SOCKS5").into()),
+    };
+    let mut rest = vec![0u8; skip];
+    s.read_exact(&mut rest).map_err(io)?;
+    https_get(s)
+}
+
+fn short_err(e: &str) -> String {
+    let low = e.to_ascii_lowercase();
+    if low.contains("timed out") || low.contains("timeout") || low.contains("10060") {
+        t!("not responding (timeout)", "не отвечает (таймаут)").into()
+    } else if low.contains("refused") || low.contains("10061") {
+        t!("connection refused", "соединение отклонено").into()
+    } else if low.contains("reset") || low.contains("10054") {
+        t!("connection reset", "соединение сброшено").into()
+    } else {
+        e.chars().take(120).collect()
+    }
+}
+
+fn finish(t: Instant, r: Result<String, String>) -> (Check, Option<String>) {
+    let at = crate::core::clock()[..5].to_string();
+    let r = r.and_then(|body| {
+        let (ip, loc) = parse_trace(&body);
+        if ip.is_empty() { Err(t!("response without IP", "ответ без IP").to_string()) } else { Ok((ip, loc)) }
+    });
+    match r {
+        Ok((exit_ip, country)) => (Check { ok: true, ms: t.elapsed().as_millis() as u32, exit_ip, country, at }, None),
+        Err(e) => (Check { ok: false, at, ..Default::default() }, Some(e)),
+    }
+}
+
+/// Проверка прокси напрямую (без Xray). VLESS и HTTPS-прокси так не проверить — только через порт.
+pub fn proxy(kind: &ProxyKind) -> (Check, Option<String>) {
+    let t = Instant::now();
+    let r = match kind {
+        ProxyKind::Http(s) if s.tls => Err(t!("HTTPS proxy is checked via port", "HTTPS-прокси проверяется через порт").into()),
+        ProxyKind::Http(s) => via_http(&s.address, s.port, &s.user, &s.pass),
+        ProxyKind::Socks(s) => via_socks(&s.address, s.port, &s.user, &s.pass),
+        ProxyKind::Vless(_) => Err(t!("VLESS is checked via port only", "VLESS проверяется только через порт").into()),
+    };
+    finish(t, r)
+}
+
+/// Проверка всей цепочки: `127.0.0.1:порт` → Xray → прокси → интернет.
+pub fn via_port(port: u16) -> (Check, Option<String>) {
+    let t = Instant::now();
+    finish(t, via_http("127.0.0.1", port, "", ""))
+}
+
+/// Проверить список прокси: `PARALLEL` рабочих потоков берут из общей очереди следующий, как только закончили
+/// свой (медленный прокси не держит остальных). `done` вызывается на каждый результат (из рабочих потоков).
+pub fn many<F>(items: Vec<(String, How)>, done: F)
+where
+    F: Fn(String, Check, Option<String>) + Send + Sync + 'static,
+{
+    many_with(
+        items,
+        PARALLEL,
+        |h: &How| match h {
+            How::Direct(kind) => proxy(kind),
+            How::Port(port) => via_port(*port),
+        },
+        done,
+    );
+}
+
+/// Как проверять прокси в «Проверить все»: напрямую или через его порт (VLESS и HTTPS — только так).
+#[derive(Clone, Debug)]
+pub enum How {
+    Direct(Box<ProxyKind>),
+    Port(u16),
+}
+
+fn many_with<T, C, F>(items: Vec<(String, T)>, workers: usize, check: C, done: F)
+where
+    T: Send + 'static,
+    C: Fn(&T) -> (Check, Option<String>) + Send + Sync + 'static,
+    F: Fn(String, Check, Option<String>) + Send + Sync + 'static,
+{
+    use std::sync::{Arc, Mutex};
+    let workers = workers.min(items.len());
+    let queue = Arc::new(Mutex::new(items.into_iter()));
+    let (check, done) = (Arc::new(check), Arc::new(done));
+    let handles: Vec<_> = (0..workers)
+        .map(|_| {
+            let (queue, check, done) = (queue.clone(), check.clone(), done.clone());
+            std::thread::spawn(move || loop {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((id, kind)) = next else { break };
+                let (c, e) = check(&kind);
+                done(id, c, e);
+            })
+        })
+        .collect();
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+/// Порт свободен? Нет — кем занят (имя exe), если удалось узнать. Проверять, когда наш Xray остановлен.
+/// Проверяются TCP и UDP (вход Xray открывает оба); диапазоны, зарезервированные Windows (WSL, Hyper-V), — отдельно.
+pub fn port_busy(listen: &str, port: u16) -> Option<String> {
+    let err = match (std::net::TcpListener::bind((listen, port)), std::net::UdpSocket::bind((listen, port))) {
+        (Ok(_), Ok(_)) => return None,
+        (Err(e), _) | (_, Err(e)) => e,
+    };
+    if err.raw_os_error() == Some(10013) {
+        return Some(t!("reserved by Windows (WSL / Hyper-V)", "зарезервирован Windows (WSL / Hyper-V)").into());
+    }
+    Some(port_owner(port).unwrap_or_else(|| t!("another app", "другой программой").into()))
+}
+
+/// Имя процесса, слушающего TCP-порт (таблица соединений Windows).
+pub fn port_owner(port: u16) -> Option<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+    let mut size = 0u32;
+    unsafe {
+        let _ = GetExtendedTcpTable(None, &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 64];
+        if GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0 {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let pid = rows.iter().find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)?.dwOwningPid;
+        let exe = crate::procs::snapshot().into_iter().find(|p| p.pid == pid)?.exe;
+        exe.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_parse() {
+        let body = "fl=1\nh=www.cloudflare.com\nip=203.0.113.12\nts=1\nloc=nl\nwarp=off\n";
+        assert_eq!(parse_trace(body), ("203.0.113.12".into(), "NL".into()));
+    }
+
+    /// Живая проверка: `XD_TEST_PROXY=http://логин:пароль@хост:порт cargo test --lib live_proxy -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_proxy() {
+        let url = std::env::var("XD_TEST_PROXY").expect("XD_TEST_PROXY");
+        let (parsed, _) = crate::import::parse_list(&url);
+        let p = &parsed[0];
+        let srv = crate::model::ProxyServer { address: p.address.clone(), port: p.port, user: p.user.clone(), pass: p.pass.clone(), ..Default::default() };
+        let kind = if url.starts_with("socks") { ProxyKind::Socks(srv) } else { ProxyKind::Http(srv) };
+        let (c, e) = proxy(&kind);
+        println!("check: {c:?} err: {e:?}");
+        assert!(c.ok, "{e:?}");
+        assert!(!c.exit_ip.is_empty() && c.country.len() == 2);
+        // Неверный пароль — понятная ошибка.
+        let bad = match kind {
+            ProxyKind::Http(mut x) => { x.pass.push('x'); ProxyKind::Http(x) }
+            ProxyKind::Socks(mut x) => { x.pass.push('x'); ProxyKind::Socks(x) }
+            k => k,
+        };
+        let (c2, e2) = proxy(&bad);
+        println!("bad: ok={} err={e2:?}", c2.ok);
+        assert!(!c2.ok);
+        // Через порт приложения (если запущено): XD_TEST_PORT=18119.
+        if let Ok(port) = std::env::var("XD_TEST_PORT") {
+            let (c3, e3) = via_port(port.parse().unwrap());
+            println!("port {port}: {c3:?} {e3:?}");
+            assert!(c3.ok);
+        }
+    }
+
+    /// Пул: медленный прокси не держит остальных, каждый проверен ровно один раз.
+    #[test]
+    fn pool_does_not_wait_for_slowest() {
+        use std::sync::{Arc, Mutex};
+        let items: Vec<(String, ProxyKind)> = (0..9u16)
+            .map(|i| (i.to_string(), ProxyKind::Http(crate::model::ProxyServer { port: i, ..Default::default() })))
+            .collect();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        let t = Instant::now();
+        many_with(
+            items,
+            3,
+            |k| {
+                let ProxyKind::Http(s) = k else { unreachable!() };
+                // Первый — 1000 мс, остальные — по 100: порциями по 3 вышло бы ≥ 1200 мс, пулом — около 1000.
+                std::thread::sleep(Duration::from_millis(if s.port == 0 { 1000 } else { 100 }));
+                (Check { ok: true, ..Default::default() }, None)
+            },
+            move |id, _, _| g.lock().unwrap().push(id),
+        );
+        let ms = t.elapsed().as_millis();
+        let mut got = got.lock().unwrap().clone();
+        assert_eq!(got.last().map(String::as_str), Some("0"), "медленный — последним");
+        got.sort();
+        assert_eq!(got, (0..9).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert!(ms < 1150, "{ms} мс");
+        many_with(Vec::<(String, How)>::new(), 3, |_| unreachable!(), |_, _, _| unreachable!());
+    }
+
+    #[test]
+    fn busy_detects_owner() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = l.local_addr().unwrap().port();
+        let owner = port_busy("127.0.0.1", port).expect("порт занят");
+        assert!(owner.to_ascii_lowercase().ends_with(".exe"), "{owner}");
+        drop(l);
+        assert!(port_busy("127.0.0.1", port).is_none());
+    }
+}

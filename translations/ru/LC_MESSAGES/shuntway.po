@@ -1,0 +1,556 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+"Plural-Forms: nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2);\n"
+
+#: ui/app.slint:375
+msgid "Search by IP or name"
+msgstr "Поиск по IP или названию"
+
+#: ui/app.slint:389
+msgid "Nothing found"
+msgstr "Ничего не найдено"
+
+#: ui/app.slint:681
+#: ui/app.slint:2346
+msgid "Ports only"
+msgstr "Только порты"
+
+#: ui/app.slint:682
+#: ui/app.slint:2347
+msgid "All except exclusions"
+msgstr "Всё, кроме исключений"
+
+#: ui/app.slint:683
+#: ui/app.slint:2348
+msgid "Ports and apps"
+msgstr "Порты и программы"
+
+#: ui/app.slint:684
+#: ui/app.slint:2349
+msgid "All via VPN"
+msgstr "Всё через VPN"
+
+#: ui/app.slint:687
+#: ui/app.slint:689
+msgid "everything else direct"
+msgstr "остальное напрямую"
+
+#: ui/app.slint:688
+msgid "ports, apps, and sites use their own rules"
+msgstr "порты, программы и сайты — по своим правилам"
+
+#: ui/app.slint:690
+msgid "including ports, without rules"
+msgstr "и порты тоже, без правил"
+
+#: ui/app.slint:803
+msgid "Exits"
+msgstr "Выходы"
+
+#: ui/app.slint:803
+#: ui/app.slint:1474
+msgid "Apps"
+msgstr "Программы"
+
+#: ui/app.slint:803
+#: ui/app.slint:1688
+msgid "Sites"
+msgstr "Сайты"
+
+#: ui/app.slint:803
+msgid "Settings"
+msgstr "Настройки"
+
+#: ui/app.slint:855
+msgid "Mode"
+msgstr "Режим"
+
+#: ui/app.slint:887
+msgid "Turn off"
+msgstr "Выключить"
+
+#: ui/app.slint:928
+msgid "Error — start"
+msgstr "Ошибка — запустить"
+
+#: ui/app.slint:928
+msgid "On"
+msgstr "Включено"
+
+#: ui/app.slint:928
+msgid "Off"
+msgstr "Выключено"
+
+#: ui/app.slint:961
+msgid "GROUPS"
+msgstr "ГРУППЫ"
+
+#: ui/app.slint:972
+msgid "No groups"
+msgstr "Нет групп"
+
+#: ui/app.slint:985
+msgid "Rename"
+msgstr "Переименовать"
+
+#: ui/app.slint:989
+#: ui/app.slint:1558
+#: ui/app.slint:1768
+msgid "Delete"
+msgstr "Удалить"
+
+#: ui/app.slint:1037
+msgid "New group"
+msgstr "Новая группа"
+
+#: ui/app.slint:1068
+#: ui/app.slint:2671
+msgid "Paste list"
+msgstr "Вставить список"
+
+#: ui/app.slint:1072
+msgid "Check all"
+msgstr "Проверить все"
+
+#: ui/app.slint:1084
+msgid "Search"
+msgstr "Поиск"
+
+#: ui/app.slint:1120
+msgid "All {}"
+msgstr "Все {}"
+
+#: ui/app.slint:1122
+msgid "Responding {}"
+msgstr "Отвечают {}"
+
+#: ui/app.slint:1123
+msgid "Not responding {}"
+msgstr "Не отвечают {}"
+
+#: ui/app.slint:1156
+#: ui/app.slint:1947
+#: ui/app.slint:2834
+msgid "Proxy"
+msgstr "Прокси"
+
+#: ui/app.slint:1161
+#: ui/app.slint:1957
+msgid "Exit IP"
+msgstr "Выходной IP"
+
+#: ui/app.slint:1166
+#: ui/app.slint:3416
+msgid "Type"
+msgstr "Тип"
+
+#: ui/app.slint:1172
+msgid "Country"
+msgstr "Страна"
+
+#: ui/app.slint:1177
+msgid "Latency"
+msgstr "Отклик"
+
+#: ui/app.slint:1182
+#: ui/app.slint:1936
+#: ui/app.slint:2803
+#: ui/app.slint:3463
+msgid "Port"
+msgstr "Порт"
+
+#: ui/app.slint:1193
+msgid "No proxies"
+msgstr "Нет прокси"
+
+#: ui/app.slint:1220
+msgid "Turn on"
+msgstr "Включить"
+
+#: ui/app.slint:1224
+#: ui/app.slint:1991
+msgid "Check"
+msgstr "Проверить"
+
+#: ui/app.slint:1228
+msgid "Copy (Ctrl+C)"
+msgstr "Копировать (Ctrl+C)"
+
+#: ui/app.slint:1232
+msgid "Assign port…"
+msgstr "Дать порт…"
+
+#: ui/app.slint:1236
+#: ui/app.slint:1550
+#: ui/app.slint:1983
+msgid "Edit…"
+msgstr "Изменить…"
+
+#: ui/app.slint:1240
+msgid "Rename (F2)"
+msgstr "Переименовать (F2)"
+
+#: ui/app.slint:1244
+msgid "Move to group"
+msgstr "Перенести в группу"
+
+#: ui/app.slint:1251
+msgid "Replace everywhere with…"
+msgstr "Заменить везде на…"
+
+#: ui/app.slint:1255
+msgid "Delete (Del)"
+msgstr "Удалить (Del)"
+
+#: ui/app.slint:1482
+msgid "+ App"
+msgstr "+ Программа"
+
+#: ui/app.slint:1514
+msgid "App"
+msgstr "Программа"
+
+#: ui/app.slint:1521
+#: ui/app.slint:1735
+#: ui/app.slint:3286
+#: ui/app.slint:3361
+msgid "Via"
+msgstr "Через"
+
+#: ui/app.slint:1531
+msgid "No apps"
+msgstr "Нет программ"
+
+#: ui/app.slint:1546
+#: ui/app.slint:1760
+msgid "Change \"Via\"…"
+msgstr "Сменить «через»…"
+
+#: ui/app.slint:1554
+msgid "Open folder"
+msgstr "Открыть папку"
+
+#: ui/app.slint:1651
+#: ui/app.slint:1839
+msgid "Direct"
+msgstr "Напрямую"
+
+#: ui/app.slint:1696
+msgid "+ Site"
+msgstr "+ Сайт"
+
+#: ui/app.slint:1728
+#: ui/app.slint:3341
+msgid "Site"
+msgstr "Сайт"
+
+#: ui/app.slint:1745
+msgid "No sites"
+msgstr "Нет сайтов"
+
+#: ui/app.slint:1764
+msgid "Site domains…"
+msgstr "Домены сайта…"
+
+#: ui/app.slint:1878
+#: ui/app.slint:1905
+msgid "Ports"
+msgstr "Порты"
+
+#: ui/app.slint:1878
+#: ui/app.slint:2150
+msgid "General"
+msgstr "Общие"
+
+#: ui/app.slint:1878
+#: ui/app.slint:2544
+msgid "Log"
+msgstr "Журнал"
+
+#: ui/app.slint:1913
+msgid "+ Port"
+msgstr "+ Порт"
+
+#: ui/app.slint:1942
+#: ui/app.slint:2824
+#: ui/app.slint:2875
+#: ui/app.slint:3407
+msgid "Name"
+msgstr "Название"
+
+#: ui/app.slint:1952
+msgid "Group"
+msgstr "Группа"
+
+#: ui/app.slint:1968
+msgid "No ports"
+msgstr "Нет портов"
+
+#: ui/app.slint:1987
+msgid "Change proxy…"
+msgstr "Сменить прокси…"
+
+#: ui/app.slint:1995
+msgid "Copy address"
+msgstr "Копировать адрес"
+
+#: ui/app.slint:1999
+msgid "Delete port"
+msgstr "Удалить порт"
+
+#: ui/app.slint:2124
+msgid "Copy port address"
+msgstr "Копировать адрес порта"
+
+#: ui/app.slint:2170
+msgid "Language"
+msgstr "Язык"
+
+#: ui/app.slint:2187
+msgid "As in Windows"
+msgstr "Как в Windows"
+
+#: ui/app.slint:2229
+msgid "STARTUP"
+msgstr "ЗАПУСК"
+
+#: ui/app.slint:2241
+msgid "Start at Windows sign-in"
+msgstr "Запускать при входе в Windows"
+
+#: ui/app.slint:2262
+msgid "On startup"
+msgstr "При запуске"
+
+#: ui/app.slint:2293
+msgid "Turn on immediately"
+msgstr "Сразу включаться"
+
+#: ui/app.slint:2316
+msgid "Wait for click"
+msgstr "Ждать клика"
+
+#: ui/app.slint:2334
+msgid "Startup mode"
+msgstr "Режим при запуске"
+
+#: ui/app.slint:2345
+msgid "Last used"
+msgstr "Последний"
+
+
+
+
+#: ui/app.slint:2450
+msgid "LEAK PROTECTION"
+msgstr "ЗАЩИТА ОТ УТЕЧЕК"
+
+#: ui/app.slint:2462
+msgid "On: internet via Xray only"
+msgstr "Включена: в интернет только через Xray"
+
+#: ui/app.slint:2462
+msgid "Internet via Xray only"
+msgstr "В интернет только через Xray"
+
+#: ui/app.slint:2477
+msgid "Windows filters (WFP): if Xray crashes, \"Off\" is clicked, or the app is closed, internet is blocked until you turn protection off here. Local network still works. With protection on, choose an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct."
+msgstr "Фильтры Windows (WFP): упал Xray, нажато «Выключено» или приложение закрыто — интернета нет, пока защиту не выключить здесь. Локальная сеть работает. С защитой выбирайте режим «Всё…»: в «Только порты» работают только порты, в «Порты и программы» «остальное» идёт напрямую."
+
+#: ui/app.slint:2499
+msgid "SETTINGS BACKUP"
+msgstr "КОПИЯ НАСТРОЕК"
+
+#: ui/app.slint:2511
+msgid "Save to file…"
+msgstr "Сохранить в файл…"
+
+#: ui/app.slint:2517
+msgid "Load from file…"
+msgstr "Загрузить из файла…"
+
+#: ui/app.slint:2524
+msgid "The file stores proxy passwords in plain text"
+msgstr "В файле пароли прокси открытым текстом"
+
+#: ui/app.slint:2552
+msgid "Copy"
+msgstr "Копировать"
+
+#: ui/app.slint:2557
+msgid "Clear"
+msgstr "Очистить"
+
+#: ui/app.slint:2575
+msgid "Log is empty"
+msgstr "Журнал пуст"
+
+#: ui/app.slint:2686
+msgid "Type without prefix"
+msgstr "Тип без префикса"
+
+#: ui/app.slint:2702
+msgid "Not set"
+msgstr "Не задан"
+
+#: ui/app.slint:2740
+#: ui/app.slint:2848
+#: ui/app.slint:2893
+#: ui/app.slint:2943
+#: ui/app.slint:3308
+#: ui/app.slint:3375
+#: ui/app.slint:3575
+#: ui/app.slint:3607
+msgid "Cancel"
+msgstr "Отмена"
+
+#: ui/app.slint:2741
+#: ui/app.slint:3248
+#: ui/app.slint:3309
+msgid "Add"
+msgstr "Добавить"
+
+#: ui/app.slint:2763
+msgid "New port"
+msgstr "Новый порт"
+
+#: ui/app.slint:2763
+msgid "Edit port"
+msgstr "Изменить порт"
+
+#: ui/app.slint:2781
+#: ui/app.slint:3457
+msgid "Address"
+msgstr "Адрес"
+
+#: ui/app.slint:2827
+msgid "e.g., Brave"
+msgstr "например, Brave"
+
+#: ui/app.slint:2850
+msgid "Create and copy"
+msgstr "Создать и скопировать"
+
+#: ui/app.slint:2850
+#: ui/app.slint:2894
+#: ui/app.slint:3309
+#: ui/app.slint:3376
+#: ui/app.slint:3576
+msgid "Save"
+msgstr "Сохранить"
+
+#: ui/app.slint:2916
+msgid "Selection"
+msgstr "Выбор"
+
+#: ui/app.slint:2944
+msgid "Select"
+msgstr "Выбрать"
+
+#: ui/app.slint:2971
+msgid "New app"
+msgstr "Новая программа"
+
+#: ui/app.slint:3008
+msgid "Pick window"
+msgstr "Указать окно"
+
+#: ui/app.slint:3017
+msgid "Browse…"
+msgstr "Обзор…"
+
+#: ui/app.slint:3038
+msgid "Search running apps"
+msgstr "Поиск среди запущенных"
+
+#: ui/app.slint:3052
+msgid "No running apps"
+msgstr "Нет запущенных программ"
+
+#: ui/app.slint:3124
+msgid "App root"
+msgstr "Корень программы"
+
+#: ui/app.slint:3182
+msgid "Captured files"
+msgstr "Что ловится"
+
+#: ui/app.slint:3189
+msgid "+ File"
+msgstr "+ Файл"
+
+#: ui/app.slint:3331
+msgid "New site"
+msgstr "Новый сайт"
+
+#: ui/app.slint:3344
+msgid "e.g., github.com"
+msgstr "например, github.com"
+
+#: ui/app.slint:3351
+msgid "More domains"
+msgstr "Ещё домены"
+
+#: ui/app.slint:3398
+msgid "Edit proxy"
+msgstr "Изменить прокси"
+
+#: ui/app.slint:3408
+msgid "empty — address"
+msgstr "пусто — адрес"
+
+#: ui/app.slint:3458
+msgid "IP or domain"
+msgstr "IP или домен"
+
+#: ui/app.slint:3472
+msgid "Username"
+msgstr "Логин"
+
+#: ui/app.slint:3473
+#: ui/app.slint:3478
+msgid "none"
+msgstr "нет"
+
+#: ui/app.slint:3477
+msgid "Password"
+msgstr "Пароль"
+
+#: ui/app.slint:3495
+msgid "New link — address, key, TCP or XHTTP, and Vision are taken from it"
+msgstr "Новая ссылка — адрес, ключ, TCP или XHTTP, Vision берутся из неё"
+
+#: ui/app.slint:3497
+msgid "vless://…   empty — keep as is"
+msgstr "vless://…   пусто — оставить как есть"
+
+#: ui/app.slint:3516
+msgid "Mux instead of Vision: the server needs a client without flow."
+msgstr "Mux вместо Vision: на сервере нужен клиент без flow."
+
+#: ui/app.slint:3517
+msgid "Multiple connections inside one — sites open faster."
+msgstr "Несколько соединений внутри одного — сайты открываются быстрее."
+
+#: ui/app.slint:3526
+msgid "XHTTP mode"
+msgstr "Режим XHTTP"
+
+#: ui/app.slint:3608
+msgid "Confirm"
+msgstr "Подтвердить"
+
+#: ui/app.slint:3308
+msgid "Edit app"
+msgstr "Изменить программу"
+
+msgid "UPDATES"
+msgstr "ОБНОВЛЕНИЯ"
+
+msgid "Check for updates"
+msgstr "Проверить обновления"
+
+msgid "Roll back Xray to {}"
+msgstr "Откатить Xray на {}"
