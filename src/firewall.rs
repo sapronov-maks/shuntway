@@ -324,14 +324,16 @@ mod wfp {
         ok(unsafe { FwpmTransactionBegin0(e.0, 0) }, t!("begin transaction", "начать транзакцию"))?;
         let r = (|| {
             let mut pname = wide("Shuntway-dry");
-            let provider = FWPM_PROVIDER0 { providerKey: PROVIDER, displayData: FWPM_DISPLAY_DATA0 { name: PWSTR(pname.as_mut_ptr()), ..Default::default() }, ..Default::default() };
+            // Persistent, like the real path: persistent filters under a dynamic provider/sublayer are rejected
+            // (FWP_E_LIFETIME_MISMATCH). The transaction is aborted, so nothing stays in Windows.
+            let provider = FWPM_PROVIDER0 { providerKey: PROVIDER, displayData: FWPM_DISPLAY_DATA0 { name: PWSTR(pname.as_mut_ptr()), ..Default::default() }, flags: FWPM_PROVIDER_FLAG_PERSISTENT, ..Default::default() };
             let r = unsafe { FwpmProviderAdd0(e.0, &provider, PSECURITY_DESCRIPTOR::default()) };
             if r != FWP_E_ALREADY_EXISTS {
                 ok(r, t!("provider", "поставщик"))?;
             }
             let mut sname = wide("Shuntway-dry");
             let mut pkey = PROVIDER;
-            let sub = FWPM_SUBLAYER0 { subLayerKey: SUBLAYER, displayData: FWPM_DISPLAY_DATA0 { name: PWSTR(sname.as_mut_ptr()), ..Default::default() }, providerKey: &mut pkey, weight: 0xFFFF, ..Default::default() };
+            let sub = FWPM_SUBLAYER0 { subLayerKey: SUBLAYER, displayData: FWPM_DISPLAY_DATA0 { name: PWSTR(sname.as_mut_ptr()), ..Default::default() }, providerKey: &mut pkey, weight: 0xFFFF, flags: FWPM_SUBLAYER_FLAG_PERSISTENT, ..Default::default() };
             let r = unsafe { FwpmSubLayerAdd0(e.0, &sub, PSECURITY_DESCRIPTOR::default()) };
             if r != FWP_E_ALREADY_EXISTS {
                 ok(r, t!("sublayer", "подуровень"))?;

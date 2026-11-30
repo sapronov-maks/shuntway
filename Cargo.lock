@@ -4210,6 +4210,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "shuntway"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "embed-resource",
+ "percent-encoding",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "slint",
+ "slint-build",
+ "tray-icon",
+ "ureq",
+ "webpki-roots 0.26.11",
+ "windows 0.58.0",
+ "zip",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6266,26 +6286,6 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
-
-[[package]]
-name = "shuntway"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "embed-resource",
- "percent-encoding",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "slint",
- "slint-build",
- "tray-icon",
- "ureq",
- "webpki-roots 0.26.11",
- "windows 0.58.0",
- "zip",
-]
 
 [[package]]
 name = "yazi"
