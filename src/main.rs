@@ -2233,8 +2233,8 @@ fn single_instance() -> bool {
             let _ = windows::Win32::Foundation::CloseHandle(h);
             return false;
         }
-        // Мьютекс держим до конца процесса.
-        std::mem::forget(h);
+        // Мьютекс держим до конца процесса: ручку не закрываем (HANDLE сам не закрывается, Windows закроет при выходе).
+        let _ = h;
     }
     true
 }
