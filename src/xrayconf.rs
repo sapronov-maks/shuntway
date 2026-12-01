@@ -13,6 +13,8 @@ use serde_json::{json, Value};
 pub struct Caps {
     /// IPv6 в системе включён — TUN получает адрес IPv6 и маршрут ::/0.
     pub ipv6: bool,
+    /// Метка соединений Xray (Linux, когда у Xray есть права): по ней защита от утечек пропускает его в интернет.
+    pub mark: Option<u32>,
 }
 
 pub const TUN_TAG: &str = "tun";
@@ -66,7 +68,7 @@ pub fn inbounds(s: &Settings, caps: Caps, busy: &[u16]) -> Vec<Value> {
             routes.push("::/0".into());
         }
         let mut settings = json!({
-            "name": "Shuntway", "mtu": 1500, "gateway": gateway,
+            "name": crate::sys::TUN_NAME, "mtu": 1500, "gateway": gateway,
             "autoSystemRoutingTable": routes, "autoOutboundsInterface": "auto"
         });
         if s.mode.uses_vpn() {
@@ -169,6 +171,17 @@ pub fn outbounds(s: &Settings) -> Vec<Value> {
     v
 }
 
+/// Выходы с меткой соединений (если она есть): все, что сами открывают соединения (не blackhole и не dns).
+pub fn outbounds_for(s: &Settings, caps: Caps) -> Vec<Value> {
+    let mut v = outbounds(s);
+    if let Some(mark) = caps.mark {
+        for o in v.iter_mut().filter(|o| !matches!(o["protocol"].as_str(), Some("blackhole" | "dns"))) {
+            o["streamSettings"]["sockopt"]["mark"] = json!(mark);
+        }
+    }
+    v
+}
+
 /// Правило; если выход — HTTP-прокси, перед ним то же для UDP → блок (UDP он не умеет: режем сразу, без
 /// ожидания и без засорения журнала; напрямую не уходит).
 fn push(s: &Settings, r: &mut Vec<Value>, rule: Value) {
@@ -256,7 +269,7 @@ pub fn full_config(s: &Settings, caps: Caps, busy: &[u16]) -> Value {
         "log": { "loglevel": "warning", "access": "none" },
         "api": { "tag": "api", "listen": format!("127.0.0.1:{}", s.api_port), "services": ["RoutingService"] },
         "inbounds": inbounds(s, caps, busy),
-        "outbounds": outbounds(s),
+        "outbounds": outbounds_for(s, caps),
         "routing": { "domainStrategy": "AsIs", "rules": rules(s, busy) }
     });
     if s.needs_tun() {
@@ -480,7 +493,7 @@ pub mod tests {
         for mode in Mode::ALL {
             let mut s = sample();
             s.mode = mode;
-            for (i, caps) in [Caps { ipv6: true }, Caps::default()].into_iter().enumerate() {
+            for (i, caps) in [Caps { ipv6: true, ..Default::default() }, Caps::default()].into_iter().enumerate() {
                 let f = dir.join(format!("{mode:?}-{i}.json"));
                 std::fs::write(&f, serde_json::to_string_pretty(&full_config(&s, caps, &[])).unwrap()).unwrap();
                 let out = std::process::Command::new(&xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();

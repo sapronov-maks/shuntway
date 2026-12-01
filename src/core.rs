@@ -1,4 +1,4 @@
-//! Запуск Xray: свой процесс в Job Object (умирает вместе с приложением), журнал — в кольцевой буфер,
+//! Запуск Xray: свой процесс, привязанный к приложению (умирает вместе с ним), журнал — в кольцевой буфер,
 //! правила на лету — `xray api adrules` целым списком.
 
 use crate::model::Settings;
@@ -7,12 +7,10 @@ use crate::xrayconf::{self, Caps};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::thread::JoinHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LOG_LINES: usize = 500;
 
 #[derive(Clone, Default)]
@@ -37,15 +35,15 @@ impl Log {
     }
 }
 
-/// Время ЧЧ:ММ:СС по местному времени Windows.
+/// Время ЧЧ:ММ:СС по местному времени.
 pub fn clock() -> String {
-    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+    crate::sys::clock()
 }
 
 pub struct Core {
     child: Option<Child>,
-    job: Option<Job>,
+    /// Привязка Xray к приложению: не переживёт его, даже если приложение упадёт.
+    tie: Option<crate::sys::Tie>,
     pub log: Log,
     pub exe: Option<PathBuf>,
     /// Номер запуска: по нему конец вывода старого процесса не принимается за падение нового.
@@ -59,7 +57,7 @@ pub struct Core {
 
 impl Core {
     pub fn new(log: Log) -> Self {
-        Core { child: None, job: None, log, exe: None, run_id: 0, tail: Arc::default(), on_exit: None }
+        Core { child: None, tie: None, log, exe: None, run_id: 0, tail: Arc::default(), on_exit: None }
     }
 
     /// Этот запуск — текущий и мы его не останавливали (значит, Xray завершился сам).
@@ -74,7 +72,7 @@ impl Core {
             let _ = c.kill();
             let _ = c.wait();
         }
-        self.job = None;
+        self.tie = None;
     }
 
     pub fn running(&mut self) -> bool {
@@ -90,19 +88,18 @@ impl Core {
         self.stop();
         let cfg = paths::config_file();
         write_json(&cfg, &xrayconf::full_config(s, caps, busy))?;
-        let mut child = Command::new(exe)
-            .args(["run", "-c"])
-            .arg(&cfg)
-            .current_dir(exe.parent().unwrap_or(Path::new(".")))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"))?;
-        let job = Job::new().and_then(|j| j.assign(&child).map(|_| j));
-        if let Err(e) = &job {
-            self.log.push(tf!("Job Object: {e} — Xray may outlive the app", "Job Object: {e} — Xray может пережить приложение"));
+        let (mut child, tie) = crate::sys::spawn_tied(
+            Command::new(exe)
+                .args(["run", "-c"])
+                .arg(&cfg)
+                .current_dir(exe.parent().unwrap_or(Path::new(".")))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .map_err(|e| tf!("failed to start Xray: {e}", "не запустился Xray: {e}"))?;
+        if let Err(e) = &tie {
+            self.log.push(tf!("{e} — Xray may outlive the app", "{e} — Xray может пережить приложение"));
         }
         // Журнал читается непрерывно: иначе канал вывода переполнится и Xray встанет.
         // Конец stdout = процесс завершился: так узнаём о падении без опроса.
@@ -124,7 +121,7 @@ impl Core {
             });
         }
         self.child = Some(child);
-        self.job = job.ok();
+        self.tie = tie.ok();
         self.exe = Some(exe.to_path_buf());
         // Дать Xray поднять входы; если упал сразу — сказать почему.
         std::thread::sleep(std::time::Duration::from_millis(400));
@@ -140,11 +137,10 @@ impl Core {
 
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            crate::sys::stop_child(&mut c);
             self.log.push(t!("Xray stopped", "Xray остановлен"));
         }
-        self.job = None;
+        self.tie = None;
     }
 
     /// Заменяет все правила в работающем Xray без перезапуска.
@@ -221,17 +217,19 @@ pub fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), String> {
     }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // Настройки и конфиг Xray — с паролями и ключами: только этому пользователю.
+    crate::sys::restrict(&tmp);
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Запуск xray.exe с аргументами (+ файл в конце). Возвращает (успех, вывод).
+/// Запуск Xray с аргументами (+ файл в конце). Возвращает (успех, вывод).
 fn run(exe: &Path, args: &[&str], file: Option<&Path>) -> Result<(bool, String), String> {
     let mut c = Command::new(exe);
-    c.args(args).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null());
+    crate::sys::quiet(c.args(args).stdin(Stdio::null()));
     if let Some(f) = file {
         c.arg(f);
     }
-    let out = c.output().map_err(|e| format!("xray.exe: {e}"))?;
+    let out = c.output().map_err(|e| format!("Xray: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     Ok((out.status.success(), text))
 }
@@ -247,7 +245,7 @@ pub fn test_config(exe: &Path, cfg: &Path) -> Result<(), String> {
     }
 }
 
-/// Версия xray.exe («26.10.31»).
+/// Версия Xray («26.10.31»).
 pub fn exe_version(exe: &Path) -> Option<String> {
     let (_, text) = run(exe, &["version"], None).ok()?;
     text.split_whitespace().nth(1).map(str::to_string)
@@ -255,7 +253,7 @@ pub fn exe_version(exe: &Path) -> Option<String> {
 
 /// Проверка VLESS / HTTPS-прокси без рабочего порта: отдельный Xray только с этим прокси на свободном локальном
 /// порту, проверка через него как через порт, затем Xray закрывается. Рабочий Xray не трогается. Конфиг (в нём
-/// ключи) удаляется сразу, как Xray его прочитал; сам процесс — в Job Object, не переживёт приложение.
+/// ключи) удаляется сразу, как Xray его прочитал; сам процесс привязан к приложению и не переживёт его.
 pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate::model::Check, Option<String>) {
     let fail = |e: String| (crate::model::Check { ok: false, at: clock()[..5].to_string(), ..Default::default() }, Some(e));
     let port = match std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()) {
@@ -271,23 +269,22 @@ pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate
     if let Err(e) = write_json(&cfg, &conf) {
         return fail(e);
     }
-    let spawned = Command::new(exe)
-        .args(["run", "-c"])
-        .arg(&cfg)
-        .current_dir(exe.parent().unwrap_or(Path::new(".")))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
-    let mut child = match spawned {
+    let spawned = crate::sys::spawn_tied(
+        Command::new(exe)
+            .args(["run", "-c"])
+            .arg(&cfg)
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    let (mut child, _tie) = match spawned {
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&cfg);
-            return fail(tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"));
+            return fail(tf!("failed to start Xray: {e}", "не запустился Xray: {e}"));
         }
     };
-    let _job = Job::new().and_then(|j| j.assign(&child).map(|_| j));
     // Ждём, пока Xray откроет порт (обычно доли секунды), не дольше 5 с.
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let started = std::time::Instant::now();
@@ -311,41 +308,6 @@ pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate
     let _ = child.kill();
     let _ = child.wait();
     r
-}
-
-/// Job Object с «убить всех при закрытии»: Xray не переживёт приложение, даже если оно упадёт.
-struct Job(windows::Win32::Foundation::HANDLE);
-
-unsafe impl Send for Job {}
-
-impl Job {
-    fn new() -> Result<Job, String> {
-        use windows::Win32::System::JobObjects::*;
-        unsafe {
-            let h = CreateJobObjectW(None, None).map_err(|e| e.to_string())?;
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32)
-                .map_err(|e| e.to_string())?;
-            Ok(Job(h))
-        }
-    }
-
-    fn assign(&self, child: &Child) -> Result<(), String> {
-        use std::os::windows::io::AsRawHandle;
-        unsafe {
-            windows::Win32::System::JobObjects::AssignProcessToJobObject(self.0, windows::Win32::Foundation::HANDLE(child.as_raw_handle() as _))
-                .map_err(|e| e.to_string())
-        }
-    }
-}
-
-impl Drop for Job {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
 }
 
 #[cfg(test)]

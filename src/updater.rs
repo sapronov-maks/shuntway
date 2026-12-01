@@ -1,13 +1,14 @@
-//! Xray — всегда последняя версия: GitHub releases → Xray-windows-64.zip + .dgst (SHA-256) →
-//! папка core\<версия>\ → `run -test` с текущими настройками → переключение. Храним 2 последние для отката.
+//! Xray — всегда последняя версия: GitHub releases → архив для этой ОС (Xray-windows-64.zip / Xray-linux-64.zip)
+//! и его .dgst (SHA-256) → папка core/<версия>/ → `run -test` с текущими настройками → переключение. Храним две
+//! последние для отката.
 
 use crate::paths;
+use crate::sys::{XRAY_ASSET as ASSET, XRAY_EXE};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::PathBuf;
 
 const API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases/latest";
-const ASSET: &str = "Xray-windows-64.zip";
 const AGENT: &str = "Shuntway";
 const MAX_ZIP: u64 = 100 * 1024 * 1024;
 
@@ -30,7 +31,7 @@ pub fn latest() -> Result<Release, String> {
     };
     Ok(Release {
         version: tag.trim_start_matches('v').to_string(),
-        zip_url: find(ASSET).ok_or(t!("release has no Xray-windows-64.zip", "в выпуске нет Xray-windows-64.zip"))?,
+        zip_url: find(ASSET).ok_or_else(|| tf!("release has no {ASSET}", "в выпуске нет {ASSET}"))?,
         dgst_url: find(&format!("{ASSET}.dgst")).ok_or(t!("release has no .dgst", "в выпуске нет .dgst"))?,
     })
 }
@@ -53,13 +54,13 @@ pub fn dgst_sha256(text: &str) -> Option<String> {
         .map(|s| s.trim().to_ascii_lowercase())
 }
 
-/// Скачивает, проверяет хеш, распаковывает в core\<версия>\. Возвращает путь к xray.exe.
+/// Скачивает, проверяет хеш, распаковывает в core/<версия>/. Возвращает путь к Xray.
 pub fn install(r: &Release) -> Result<PathBuf, String> {
     // Два нажатия «Проверить обновления» подряд не должны распаковывать в одну папку одновременно.
     static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = paths::core_dir().join(&r.version);
-    let exe = dir.join("xray.exe");
+    let exe = dir.join(XRAY_EXE);
     if exe.is_file() {
         return Ok(exe);
     }
@@ -80,15 +81,16 @@ pub fn install(r: &Release) -> Result<PathBuf, String> {
         let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
         // Берём только нужное; гео-базы не используем.
         let Some(name) = f.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) else { continue };
-        if !(name.eq_ignore_ascii_case("xray.exe") || name.eq_ignore_ascii_case("wintun.dll") || name.starts_with("LICENSE")) {
+        if !(name.eq_ignore_ascii_case(XRAY_EXE) || name.eq_ignore_ascii_case("wintun.dll") || name.starts_with("LICENSE")) {
             continue;
         }
         let mut out = std::fs::File::create(tmp.join(&name)).map_err(|e| e.to_string())?;
         std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
     }
-    if !tmp.join("xray.exe").is_file() {
-        return Err(t!("xray.exe not found in archive", "в архиве нет xray.exe").into());
+    if !tmp.join(XRAY_EXE).is_file() {
+        return Err(tf!("{XRAY_EXE} not found in archive", "в архиве нет {XRAY_EXE}"));
     }
+    crate::sys::make_executable(&tmp.join(XRAY_EXE))?;
     std::fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(exe)
 }
@@ -99,7 +101,7 @@ pub fn installed() -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().join("xray.exe").is_file())
+        .filter(|e| e.path().join(XRAY_EXE).is_file())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| !n.ends_with(".part"))
         .collect();

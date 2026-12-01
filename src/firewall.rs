@@ -1,4 +1,5 @@
-//! Защита от утечек — только по кнопке пользователя (Настройки → Общие), отдельно от режимов.
+//! Защита от утечек — только по кнопке пользователя (Настройки → Общие), отдельно от режимов. Ниже — Windows (WFP);
+//! Linux (nftables / iptables, метка соединений Xray) — модуль `nix`.
 //! Включена: в интернет можно только Xray и самому Shuntway (проверки, обновление), остальным — только через
 //! перехват Xray (адрес адаптера перехвата), к локальной сети и к себе (loopback). Xray упал или выключен —
 //! интернета нет, пока защиту не снимут. Выключена — фильтров нет совсем.
@@ -11,7 +12,9 @@
 use std::net::IpAddr;
 
 /// Поставщик и подуровень фильтров — постоянные ключи: по ним всё находится и снимается.
+#[cfg(windows)]
 const PROVIDER: windows::core::GUID = windows::core::GUID::from_u128(0x6b1f6c1e_5a0d_4d3e_9c1b_78a2d4e0c901);
+#[cfg(windows)]
 const SUBLAYER: windows::core::GUID = windows::core::GUID::from_u128(0x6b1f6c1e_5a0d_4d3e_9c1b_78a2d4e0c902);
 
 /// Адреса адаптера перехвата Xray (`xrayconf`: gateway 172.19.0.1/30 и fc00::19:1/126).
@@ -364,6 +367,182 @@ mod wfp {
     }
 }
 
+/// Защита от утечек в Linux: правила nftables (нет `nft` — iptables / ip6tables) в своей таблице `shuntway_leak`.
+/// В интернет — только соединения Xray (метка `sys::XRAY_MARK`, Xray ставит её на все выходы), адаптер перехвата,
+/// loopback и локальная сеть (с DNS роутера — в Linux системный DNS не перенаправляется в перехват). Постоянные:
+/// служба systemd ставит их при загрузке. Ставит и снимает — `pkexec` (пароль администратора); файлы — в /etc/shuntway.
+#[cfg(not(windows))]
+mod nix {
+    use std::path::Path;
+    use std::process::Command;
+
+    pub const DIR: &str = "/etc/shuntway";
+    pub const SCRIPT: &str = "/etc/shuntway/leak-protection.sh";
+    pub const UNIT: &str = "shuntway-leak-protection.service";
+
+    /// Локальные сети (как в Windows-версии): IPv4 и IPv6 (с многоадресной рассылкой IPv6). Loopback — отдельно.
+    pub fn lan(v6: bool) -> Vec<&'static str> {
+        crate::xrayconf::LAN
+            .iter()
+            .copied()
+            .filter(|s| !super::NOT_LAN.contains(s))
+            .chain(v6.then_some(super::V6_MULTICAST))
+            .filter(|s| s.contains(':') == v6)
+            .filter(|s| !matches!(*s, "127.0.0.0/8" | "::1/128"))
+            .collect()
+    }
+
+    /// Скрипт защиты: `start` — поставить правила (сначала снять прежние), `stop` — снять. Ставит его служба systemd.
+    pub fn script() -> String {
+        let (tun, mark) = (crate::sys::TUN_NAME, crate::sys::XRAY_MARK);
+        let (v4, v6) = (lan(false), lan(true));
+        let iptables = |cmd: &str, nets: &[&str]| -> String {
+            let mut r = format!(
+                "  {cmd} -N SHUNTWAY_LEAK\n  {cmd} -A SHUNTWAY_LEAK -o lo -j RETURN\n  {cmd} -A SHUNTWAY_LEAK -m mark --mark {mark:#x} -j RETURN\n  {cmd} -A SHUNTWAY_LEAK -o {tun} -j RETURN\n"
+            );
+            for n in nets {
+                r += &format!("  {cmd} -A SHUNTWAY_LEAK -d {n} -j RETURN\n");
+            }
+            r += &format!("  {cmd} -A SHUNTWAY_LEAK -j REJECT\n  {cmd} -I OUTPUT 1 -j SHUNTWAY_LEAK\n");
+            r
+        };
+        format!(
+            r#"#!/bin/sh
+# Shuntway: leak protection. Internet only via Xray (packets marked {mark:#x}), its adapter {tun},
+# loopback and the local network. Installed by Shuntway; to remove: Shuntway → Settings → General, or `shuntway --unblock`.
+set -u
+
+stop() {{
+  nft delete table inet shuntway_leak 2>/dev/null
+  for t in iptables ip6tables; do
+    command -v $t >/dev/null 2>&1 || continue
+    while $t -D OUTPUT -j SHUNTWAY_LEAK 2>/dev/null; do :; done
+    $t -F SHUNTWAY_LEAK 2>/dev/null
+    $t -X SHUNTWAY_LEAK 2>/dev/null
+  done
+  return 0
+}}
+
+start() {{
+  stop
+  if command -v nft >/dev/null 2>&1; then
+    nft -f - <<'RULES'
+table inet shuntway_leak {{
+  chain output {{
+    type filter hook output priority 0; policy accept;
+    oifname "lo" accept
+    meta mark {mark:#x} accept
+    oifname "{tun}" accept
+    ip daddr {{ {v4} }} accept
+    ip6 daddr {{ {v6} }} accept
+    reject
+  }}
+}}
+RULES
+  else
+    set -e
+{ipt4}{ipt6}  fi
+}}
+
+case "${{1:-}}" in
+  start) start ;;
+  stop) stop ;;
+  *) echo "usage: $0 start|stop" >&2; exit 2 ;;
+esac
+"#,
+            v4 = v4.join(", "),
+            v6 = v6.join(", "),
+            ipt4 = iptables("iptables", &v4),
+            ipt6 = iptables("ip6tables", &v6),
+        )
+    }
+
+    fn unit() -> String {
+        format!(
+            "[Unit]\nDescription=Shuntway leak protection (internet only via Xray)\nDefaultDependencies=no\nBefore=network-pre.target\nWants=network-pre.target\n\n\
+             [Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/sh {SCRIPT} start\nExecStop=/bin/sh {SCRIPT} stop\n\n\
+             [Install]\nWantedBy=multi-user.target\n"
+        )
+    }
+
+    /// Команды root для включения: файлы в /etc/shuntway, служба (есть systemd) или сразу правила, права Xray.
+    /// Аргументы скрипта: $1 — путь Xray, которому выдать права (пусто — не нужно).
+    pub fn install_commands() -> String {
+        format!(
+            r#"set -e
+mkdir -p {DIR}
+cat > {SCRIPT} <<'SHUNTWAY_SCRIPT'
+{script}SHUNTWAY_SCRIPT
+chmod 755 {SCRIPT}
+if [ -n "${{1:-}}" ]; then setcap cap_net_admin,cap_net_raw+ep "$1"; fi
+if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+  cat > /etc/systemd/system/{UNIT} <<'SHUNTWAY_UNIT'
+{unit}SHUNTWAY_UNIT
+  systemctl daemon-reload
+  systemctl enable {UNIT} >/dev/null 2>&1
+  systemctl restart {UNIT}
+else
+  /bin/sh {SCRIPT} start
+fi
+"#,
+            script = script(),
+            unit = unit(),
+        )
+    }
+
+    /// Команды root для снятия: служба, правила, файлы.
+    pub fn remove_commands() -> String {
+        format!(
+            r#"if [ -f /etc/systemd/system/{UNIT} ]; then
+  systemctl disable --now {UNIT} >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/{UNIT}
+  systemctl daemon-reload || true
+fi
+if [ -f {SCRIPT} ]; then /bin/sh {SCRIPT} stop; fi
+rm -rf {DIR}
+"#
+        )
+    }
+
+    fn run_as_root(commands: &str, arg: &str) -> Result<(), String> {
+        crate::sys::pkexec(Command::new("/bin/sh").arg("-c").arg(commands).arg("shuntway").arg(arg))
+    }
+
+    /// Включить: ставится один раз; уже стоит — только права новой версии Xray (если их нет).
+    pub fn enable(apps: &[String]) -> Result<(), String> {
+        let xray = apps.first().map(Path::new);
+        let need_caps = xray.is_some_and(|x| !crate::sys::net_rights(x));
+        if is_on()? {
+            return match xray {
+                Some(x) if need_caps => crate::sys::grant_tun_rights(x).map(|_| ()),
+                _ => Ok(()),
+            };
+        }
+        let arg = if need_caps { xray.map(|x| x.to_string_lossy().to_string()).unwrap_or_default() } else { String::new() };
+        run_as_root(&install_commands(), &arg)?;
+        if is_on()? {
+            Ok(())
+        } else {
+            Err(t!("rules were not installed", "правила не поставились").into())
+        }
+    }
+
+    pub fn disable() -> Result<(), String> {
+        if !is_on()? {
+            return Ok(());
+        }
+        run_as_root(&remove_commands(), "")
+    }
+
+    /// Стоит ли защита: по файлу в /etc/shuntway (читать правила nftables без прав root нельзя).
+    pub fn is_on() -> Result<bool, String> {
+        Ok(Path::new(SCRIPT).exists())
+    }
+}
+
+#[cfg(not(windows))]
+use nix as wfp;
+
 /// Включить (или пересобрать под новые пути программ): разрешены `apps` (Xray, сам Shuntway).
 pub fn enable(apps: &[String]) -> Result<(), String> {
     if cfg!(test) {
@@ -428,6 +607,7 @@ mod tests {
 
     /// Вызовы WFP по-настоящему, но транзакция отменяется — в Windows ничего не остаётся. Нужны права
     /// администратора: `cargo test --lib wfp_dry_run -- --ignored`.
+    #[cfg(windows)]
     #[test]
     #[ignore]
     fn wfp_dry_run() {

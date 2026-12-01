@@ -2,11 +2,13 @@
 
 [English](README.md) · **Русский**
 
-Лёгкое приложение для Windows поверх [Xray-core](https://github.com/XTLS/Xray-core): у каждого потребителя
+Лёгкое приложение для Windows и Linux поверх [Xray-core](https://github.com/XTLS/Xray-core): у каждого потребителя
 (локальный порт, программа, сайт или весь компьютер) свой выход. Выход — это прокси (HTTP, HTTPS, SOCKS5, VLESS)
 или прямое подключение. Через прокси идёт только то, что вы указали, остальное — напрямую.
 
-Интерфейс на русском и английском. По умолчанию — на языке Windows, переключается в «Настройки → Общие».
+Интерфейс на русском и английском. По умолчанию — на языке системы, переключается в «Настройки → Общие».
+
+В Linux пока работают только порты (см. [Linux](#linux)); всё остальное ниже — для Windows.
 
 ![Выходы: прокси с выходным IP, страной и откликом](screenshots/exits-ru.png)
 
@@ -69,15 +71,41 @@
 и выключите **Настройки → Общие → Защита от утечек → В интернет только через Xray**. Если окно совсем
 не открывается, запустите `shuntway.exe --unblock`: он снимает фильтры так же.
 
+## Linux
+
+Работает в любом дистрибутиве с рабочим столом: Ubuntu 22.04+, Debian 12+, Linux Mint 21+, Fedora, Manjaro и
+другие, в Wayland и X11, в GNOME, KDE Plasma, Cinnamon, XFCE.
+
+Что уже работает: выходы (группы, вставка списком, проверки), **порты**, автозапуск, обновления, значок в трее.
+Программы, сайты, режимы «Всё…» и защита от утечек пока только в Windows: в Linux приложение всегда в режиме
+«Только порты», эти части окна скрыты. Права root не нужны.
+
+1. Скачать `shuntway-x86_64.AppImage` из [последнего релиза](https://github.com/sapronov-maks/shuntway/releases/latest).
+2. Положить в свою папку, например `~/Apps`, и разрешить запуск: `chmod +x shuntway-x86_64.AppImage` (или свойства
+   файла → «Разрешить выполнение»). Потом не перемещать: автозапуск запоминает путь.
+3. Запустить. Дальше — как в Windows: Xray скачается сам, добавить выходы и порты.
+
+Значок в трее — по стандарту StatusNotifierItem. KDE, Cinnamon, XFCE и Ubuntu показывают его сразу; в чистом GNOME
+(например, в Debian) нужно расширение «AppIndicator and KStatusNotifierItem Support». Без трея закрытое окно
+сворачивается, а не прячется.
+
+Настройки — `~/.config/shuntway/settings.json` (читать может только владелец), Xray и рабочие файлы —
+`~/.local/share/shuntway/`, автозапуск — `~/.config/autostart/shuntway.desktop`.
+
 ## Сборка
 
-Нужны Windows 10/11 и свежий стабильный [Rust](https://rustup.rs/) (набор MSVC).
+Нужен свежий стабильный [Rust](https://rustup.rs/): в Windows 10/11 — набор MSVC; в Linux — ещё заголовки
+fontconfig (`libfontconfig1-dev` в Debian/Ubuntu, `fontconfig` в Arch/Manjaro, `fontconfig-devel` в Fedora).
 
 ```
 cargo build --release
 ```
 
-Результат — `target\release\shuntway.exe`. Тесты — `cargo test`.
+Результат — `target\release\shuntway.exe` (Windows) или `target/release/shuntway` (Linux). Тесты — `cargo test`.
+AppImage для Linux собирает `res/linux/build-appimage.sh`; файлы релизов собираются в GitHub Actions на Ubuntu 22.04,
+поэтому работают и на старых дистрибутивах.
+
+Код, зависящий от системы, — в `src/sys/` (`win.rs`, `linux.rs`) и `src/tray.rs`; остальное общее.
 
 Строки интерфейса написаны по-английски: в `ui/app.slint` (`@tr(...)`) и в коде на Rust (макросы `t!` / `tf!`,
 `src/i18n.rs`). Русский перевод окна — `translations/ru/LC_MESSAGES/shuntway.po`, он зашивается в exe.

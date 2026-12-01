@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Shuntway
+Comment=Every app, port and site gets its own exit
+Comment[ru]=У каждой программы, порта и сайта — свой выход
+Exec=shuntway
+Icon=shuntway
+Terminal=false
+Categories=Network;
+StartupWMClass=shuntway

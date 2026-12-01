@@ -41,9 +41,13 @@ fn system_is_russian() -> bool {
     id & 0x3ff == 0x19
 }
 
+/// Язык сообщений по правилам POSIX/gettext: первая непустая из `LANGUAGE` («ru:en»), `LC_ALL`, `LC_MESSAGES`, `LANG`.
 #[cfg(not(windows))]
 fn system_is_russian() -> bool {
-    std::env::var("LANG").map(|l| l.starts_with("ru")).unwrap_or(false)
+    ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+        .is_some_and(|l| l.starts_with("ru"))
 }
 
 /// Строка на текущем языке: `t!("Saved", "Сохранено")` → `&'static str`.

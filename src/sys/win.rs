@@ -4,7 +4,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
-use std::process::Command;
+use std::process::{Child, Command};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -13,8 +13,155 @@ use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-pub const PIPE: &str = r"\\.\pipe\Shuntway";
+const PIPE: &str = r"\\.\pipe\Shuntway";
 const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Перехват программ и сайтов (TUN) и защита от утечек (WFP) есть.
+pub const CAN_INTERCEPT: bool = true;
+/// Имя адаптера перехвата (Wintun).
+pub const TUN_NAME: &str = "Shuntway";
+
+/// Права на перехват в Windows — у самого приложения (манифест «от администратора»), Xray их наследует.
+pub fn grant_tun_rights(_xray: &std::path::Path) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Метка соединений не нужна: защита от утечек в Windows различает программы по пути.
+pub fn xray_mark(_xray: &std::path::Path) -> Option<u32> {
+    None
+}
+
+/// Остановить Xray. Адаптер Wintun и маршруты Windows убирает сама, когда процесс завершается.
+pub fn stop_child(c: &mut Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+/// Открыть папку в Проводнике.
+pub fn open_folder(dir: &str) {
+    let _ = Command::new("explorer.exe").arg(dir).spawn();
+}
+/// Имя исполняемого файла Xray и архив его выпуска на GitHub.
+pub const XRAY_EXE: &str = "xray.exe";
+pub const XRAY_ASSET: &str = "Xray-windows-64.zip";
+/// Файл выпуска Shuntway для этой ОС.
+pub const SELF_ASSET: &str = "shuntway.exe";
+
+/// Подключиться к каналу запущенного экземпляра.
+pub fn connect() -> Option<std::fs::File> {
+    std::fs::OpenOptions::new().read(true).write(true).open(PIPE).ok()
+}
+
+/// Первый экземпляр: именованный мьютекс. Держим до конца процесса (ручку не закрываем — Windows закроет при выходе).
+pub fn single_instance() -> bool {
+    use windows::core::w;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    unsafe {
+        let Ok(h) = CreateMutexW(None, true, w!("Local\\Shuntway-single")) else { return false };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            // Закрыть свою ручку: иначе мьютекс жил бы и после выхода первого экземпляра (ожидание `--updated`).
+            let _ = CloseHandle(h);
+            return false;
+        }
+    }
+    true
+}
+
+/// Путь своего exe, который заменяет самообновление.
+pub fn self_exe() -> Option<std::path::PathBuf> {
+    std::env::current_exe().ok()
+}
+
+/// Скачанный файл — программа этой ОС.
+pub fn is_program(bytes: &[u8]) -> bool {
+    bytes.get(..2) == Some(b"MZ")
+}
+
+/// Сделать скачанный файл запускаемым (в Windows ничего не нужно).
+pub fn make_executable(_path: &std::path::Path) -> Result<(), String> {
+    Ok(())
+}
+
+/// Файл с секретами — только этому пользователю. В Windows права папок `%APPDATA%` / `%LOCALAPPDATA%` и так такие.
+pub fn restrict(_path: &std::path::Path) {}
+
+/// Время ЧЧ:ММ:СС по местному времени.
+pub fn clock() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
+}
+
+/// Короткий запуск без окна консоли.
+pub fn quiet(cmd: &mut Command) -> &mut Command {
+    cmd.creation_flags(NO_WINDOW)
+}
+
+/// Запуск фонового процесса (Xray), который не переживёт приложение, даже если оно упадёт: Job Object с
+/// «убить всех при закрытии». Второе — ошибка привязки (процесс запущен, но может пережить приложение).
+pub fn spawn_tied(cmd: &mut Command) -> std::io::Result<(Child, Result<Tie, String>)> {
+    let child = cmd.creation_flags(NO_WINDOW).spawn()?;
+    let tie = Tie::new().and_then(|j| j.assign(&child).map(|_| j));
+    Ok((child, tie))
+}
+
+/// Привязка процесса к приложению (Job Object). Пока жива — процесс живёт; закрыта — Windows его завершает.
+pub struct Tie(HANDLE);
+
+unsafe impl Send for Tie {}
+
+impl Tie {
+    fn new() -> Result<Tie, String> {
+        use windows::Win32::System::JobObjects::*;
+        unsafe {
+            let h = CreateJobObjectW(None, None).map_err(|e| e.to_string())?;
+            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(h, JobObjectExtendedLimitInformation, &info as *const _ as *const _, std::mem::size_of_val(&info) as u32)
+                .map_err(|e| e.to_string())?;
+            Ok(Tie(h))
+        }
+    }
+
+    fn assign(&self, child: &Child) -> Result<(), String> {
+        use std::os::windows::io::AsRawHandle;
+        unsafe { windows::Win32::System::JobObjects::AssignProcessToJobObject(self.0, HANDLE(child.as_raw_handle() as _)).map_err(|e| e.to_string()) }
+    }
+}
+
+impl Drop for Tie {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Порт не открылся: особая причина этой ОС (диапазоны, зарезервированные Windows), если есть.
+pub fn port_error(e: &std::io::Error) -> Option<String> {
+    (e.raw_os_error() == Some(10013)).then(|| t!("reserved by Windows (WSL / Hyper-V)", "зарезервирован Windows (WSL / Hyper-V)").into())
+}
+
+/// Имя процесса, слушающего TCP-порт (таблица соединений Windows).
+pub fn port_owner(port: u16) -> Option<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
+    let mut size = 0u32;
+    unsafe {
+        let _ = GetExtendedTcpTable(None, &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 64];
+        if GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0 {
+            return None;
+        }
+        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
+        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
+        let pid = rows.iter().find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)?.dwOwningPid;
+        let exe = crate::procs::snapshot().into_iter().find(|p| p.pid == pid)?.exe;
+        exe.rsplit(['\\', '/']).next().map(str::to_string)
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -42,7 +189,7 @@ pub fn user_sid() -> Result<String, String> {
 
 /// Сервер канала: каждое подключение — одна строка-запрос JSON → одна строка-ответ.
 /// Доступ — только этому пользователю; метка Medium — чтобы и запуск без прав администратора мог показать окно.
-pub fn serve_pipe<F>(handler: F) -> Result<(), String>
+pub fn serve<F>(handler: F) -> Result<(), String>
 where
     F: Fn(serde_json::Value) -> serde_json::Value + Send + Sync + 'static,
 {

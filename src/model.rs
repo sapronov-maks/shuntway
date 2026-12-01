@@ -45,6 +45,11 @@ impl Mode {
     pub fn uses_sites(self) -> bool {
         self.uses_rules()
     }
+
+    /// Режим есть в этой ОС: без перехвата (Linux, пока) — только «Только порты».
+    pub fn supported(self) -> bool {
+        crate::sys::CAN_INTERCEPT || self == Mode::PortsOnly
+    }
 }
 
 /// Куда идёт порт, программа или сайт.
@@ -288,7 +293,10 @@ impl Program {
             v.push(if f.ends_with('/') { f } else { format!("{f}/") });
         }
         for f in &self.files {
-            if f.contains('\\') || f.contains('/') {
+            if crate::procs::unstable_path(f) {
+                // AppImage и flatpak: путь каждый раз другой или общий — по имени файла.
+                v.push(f.rsplit('/').next().unwrap_or(f).to_string());
+            } else if f.contains('\\') || f.contains('/') {
                 v.push(f.replace('\\', "/"));
             } else {
                 let lower = f.to_ascii_lowercase();
@@ -418,6 +426,20 @@ impl Settings {
     /// Есть ли HTTP-прокси под этим тегом (UDP через него не идёт — режем сразу).
     pub fn is_http(&self, tag: &str) -> bool {
         matches!(self.proxy(tag).map(|p| &p.kind), Some(ProxyKind::Http(_)))
+    }
+
+    /// Привести к возможностям ОС: режим — из доступных (иначе «Только порты»), защиты от утечек без перехвата нет.
+    /// Программы и сайты остаются в настройках (копия с Windows их не теряет), просто не действуют.
+    pub fn fit_os(&mut self) {
+        if !self.mode.supported() {
+            self.mode = Mode::PortsOnly;
+        }
+        if self.start.mode.is_some_and(|m| !m.supported()) {
+            self.start.mode = None;
+        }
+        if !crate::sys::CAN_INTERCEPT {
+            self.firewall = false;
+        }
     }
 
     /// Нужен ли перехват (TUN) в текущем режиме.

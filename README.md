@@ -2,12 +2,14 @@
 
 **English** · [Русский](README.ru.md)
 
-A lightweight Windows app on top of [Xray-core](https://github.com/XTLS/Xray-core): every consumer (a local port,
+A lightweight Windows and Linux app on top of [Xray-core](https://github.com/XTLS/Xray-core): every consumer (a local port,
 an app, a website or the whole computer) gets its own exit. An exit is a proxy (HTTP, HTTPS, SOCKS5, VLESS) or
 a direct connection. Only what you choose goes through a proxy; everything else goes direct.
 
-The interface is in English and Russian. By default it follows the Windows language, and you can switch it in
+The interface is in English and Russian. By default it follows the system language, and you can switch it in
 Settings → General.
+
+On Linux only the ports work for now (see [Linux](#linux)); everything else below is for Windows.
 
 ![Exits: proxies with exit IP, country and latency](screenshots/exits-en.png)
 
@@ -70,15 +72,42 @@ If leak protection has cut off your internet, open the window (the tray icon, or
 turn off **Settings → General → Leak protection → Internet via Xray only**. If the window won't open at all, run
 `shuntway.exe --unblock`: it removes the filters the same way.
 
+## Linux
+
+Works on any distribution with a desktop: Ubuntu 22.04+, Debian 12+, Linux Mint 21+, Fedora, Manjaro and others,
+on Wayland and X11, in GNOME, KDE Plasma, Cinnamon, XFCE.
+
+What works now: exits (groups, paste, checks), **ports**, autostart, updates, the tray icon. Apps, sites, the
+"All…" modes and leak protection are Windows-only for now, so on Linux the app is always in "Ports only" mode and
+those parts of the window are hidden. Root rights are not needed.
+
+1. Download `shuntway-x86_64.AppImage` from the [latest release](https://github.com/sapronov-maks/shuntway/releases/latest).
+2. Put it in a folder of your own, for example `~/Apps`, and make it executable: `chmod +x shuntway-x86_64.AppImage`
+   (or file properties → "Allow executing"). Don't move it later: autostart remembers the path.
+3. Run it. Then the same steps as on Windows: Xray is downloaded on first start, add exits and ports.
+
+The tray icon uses the StatusNotifierItem standard. KDE, Cinnamon, XFCE and Ubuntu show it out of the box; plain
+GNOME (for example Debian) needs the "AppIndicator and KStatusNotifierItem Support" extension. Without a tray the
+window minimizes instead of hiding when you close it.
+
+Settings are stored in `~/.config/shuntway/settings.json` (readable only by you), Xray and working files in
+`~/.local/share/shuntway/`, autostart in `~/.config/autostart/shuntway.desktop`.
+
 ## Build
 
-You need Windows 10/11 and a recent stable [Rust](https://rustup.rs/) (MSVC toolchain).
+You need a recent stable [Rust](https://rustup.rs/): on Windows 10/11 the MSVC toolchain; on Linux also the
+fontconfig headers (`libfontconfig1-dev` on Debian/Ubuntu, `fontconfig` on Arch/Manjaro, `fontconfig-devel` on
+Fedora).
 
 ```
 cargo build --release
 ```
 
-The result is `target\release\shuntway.exe`. Run the tests with `cargo test`.
+The result is `target\release\shuntway.exe` (Windows) or `target/release/shuntway` (Linux). Run the tests with
+`cargo test`. The Linux AppImage is packed by `res/linux/build-appimage.sh`; release files are built by GitHub
+Actions on Ubuntu 22.04, so they run on older distributions too.
+
+System-specific code is in `src/sys/` (`win.rs`, `linux.rs`) and `src/tray.rs`; everything else is shared.
 
 Interface strings are written in English in `ui/app.slint` (`@tr(...)`) and in the Rust code (`t!` / `tf!`
 macros, `src/i18n.rs`). The Russian translation of the window is in `translations/ru/LC_MESSAGES/shuntway.po`

@@ -2,7 +2,7 @@
 name = "shuntway"
 version = "0.1.1"
 edition = "2021"
-description = "Lightweight Xray client for Windows: every app, port and site gets its own exit"
+description = "Lightweight Xray client for Windows and Linux: every app, port and site gets its own exit"
 license = "GPL-3.0-only"
 repository = "https://github.com/sapronov-maks/shuntway"
 publish = false
@@ -24,9 +24,9 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 slint = { version = "1.17", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
-tray-icon = "0.21"
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -53,6 +53,16 @@ windows = { version = "0.58", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Трей — StatusNotifierItem по D-Bus, на чистом Rust (без GTK и libappindicator): KDE, Cinnamon, XFCE, MATE,
+# GNOME с расширением AppIndicator (в Ubuntu — из коробки).
+ksni = { version = "0.3", default-features = false, features = ["async-io", "blocking"] }
+# Буфер обмена: Wayland (data-control) и X11.
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
+# Диалоги «Открыть / Сохранить файл» — через XDG Desktop Portal (окно своего рабочего стола), без GTK.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 [build-dependencies]
 slint-build = "1.17"

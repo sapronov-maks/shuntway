@@ -312,6 +312,9 @@ msgstr "Язык"
 msgid "As in Windows"
 msgstr "Как в Windows"
 
+msgid "As in system"
+msgstr "Как в системе"
+
 #: ui/app.slint:2229
 msgid "STARTUP"
 msgstr "ЗАПУСК"
@@ -319,6 +322,9 @@ msgstr "ЗАПУСК"
 #: ui/app.slint:2241
 msgid "Start at Windows sign-in"
 msgstr "Запускать при входе в Windows"
+
+msgid "Start at sign-in"
+msgstr "Запускать при входе в систему"
 
 #: ui/app.slint:2262
 msgid "On startup"
@@ -364,6 +370,9 @@ msgstr "Пока защита включена, в интернет выходи
 
 msgid "What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses Windows filters (WFP); the Windows firewall rules are not changed."
 msgstr "Зачем: ни одна программа не уйдёт в интернет мимо VPN, даже если VPN оборвался. Включайте вместе с режимом «Всё…»: в «Только порты» работают только порты, а в «Порты и программы» всё остальное идёт напрямую. Сделано фильтрами Windows (WFP), правила брандмауэра Windows не меняются."
+
+msgid "What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses nftables rules (iptables if nft is missing); turning it on and off asks for the administrator password. The local network stays open, the router's DNS included."
+msgstr "Зачем: ни одна программа не уйдёт в интернет мимо VPN, даже если VPN оборвался. Включайте вместе с режимом «Всё…»: в «Только порты» работают только порты, а в «Порты и программы» всё остальное идёт напрямую. Сделано правилами nftables (нет nft — iptables); включение и выключение спрашивают пароль администратора. Локальная сеть остаётся открытой, в том числе DNS роутера."
 
 #: ui/app.slint:2499
 msgid "SETTINGS BACKUP"

@@ -550,7 +550,9 @@ export component AppWindow inherits Window {
     in property <bool> autostart;
     in property <bool> firewall;
     in property <int> on-start;                // 0 сразу включаться, 1 ждать клика
-    in property <int> language;                // 0 как в Windows, 1 English, 2 Русский
+    in property <int> language;                // 0 как в системе, 1 English, 2 Русский
+    in property <bool> can-intercept: true;    // перехват программ и сайтов, режимы, защита от утечек (пока только Windows)
+    in property <bool> on-windows: true;       // подписи про Windows («как в Windows», «при входе в Windows»)
     in property <int> start-mode;              // -1 последний, 0..3
     in property <string> app-version;
     in property <string> app-status;           // «доступна 0.2.0» / «последняя» / пусто (ещё не проверяли)
@@ -804,31 +806,34 @@ export component AppWindow inherits Window {
                     spacing: 4px;
                     alignment: start;
 
-                    for tab[i] in [@tr("Exits"), @tr("Apps"), @tr("Sites"), @tr("Settings")]: Rectangle {
+                    // Без перехвата (Linux, пока) «Программ» и «Сайтов» нет — только «Выходы» и «Настройки».
+                    for tab in root.can-intercept
+                        ? [{ page: 0, label: @tr("Exits") }, { page: 1, label: @tr("Apps") }, { page: 2, label: @tr("Sites") }, { page: 3, label: @tr("Settings") }]
+                        : [{ page: 0, label: @tr("Exits") }, { page: 3, label: @tr("Settings") }]: Rectangle {
                         height: 32px;
                         y: (parent.height - self.height) / 2;
                         min-width: tab-lbl.preferred-width + 24px;
                         border-radius: 6px;
-                        background: root.page == i ? P.nav-active : (tab-ta.has-hover ? #1d2025 : transparent);
+                        background: root.page == tab.page ? P.nav-active : (tab-ta.has-hover ? #1d2025 : transparent);
 
                         tab-ta := TouchArea {
                             mouse-cursor: pointer;
                             clicked => {
-                                root.page = i;
-                                root.page-changed(i);
+                                root.page = tab.page;
+                                root.page-changed(tab.page);
                             }
                         }
 
                         tab-lbl := Text {
-                            text: tab;
+                            text: tab.label;
                             font-size: 13px;
-                            color: root.page == i ? P.text : P.muted;
+                            color: root.page == tab.page ? P.text : P.muted;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
 
                         // Есть обновление — точка у «Настроек».
-                        if i == 3 && root.update-available: Rectangle {
+                        if tab.page == 3 && root.update-available: Rectangle {
                             x: parent.width - 9px;
                             y: 6px;
                             width: 6px;
@@ -846,10 +851,13 @@ export component AppWindow inherits Window {
                     spacing: 8px;
                     alignment: end;
 
+                    // Без перехвата режим один («Только порты») — кнопки нет (на неё ссылается меню, поэтому не `if`).
                     mode-btn := Rectangle {
+                        visible: root.can-intercept;
                         height: 32px;
                         y: (parent.height - self.height) / 2;
-                        min-width: mode-row.preferred-width + 24px;
+                        min-width: root.can-intercept ? mode-row.preferred-width + 24px : 0px;
+                        max-width: root.can-intercept ? 100000px : 0px;
                         border-radius: 16px;
                         border-width: 1px;
                         border-color: mode-ta.has-hover ? #4a5a75 : P.border;
@@ -1230,7 +1238,8 @@ export component AppWindow inherits Window {
                                     height: 36px;
 
                                     Menu {
-                                        MenuItem {
+                                        // «Включить» = выход VPN для режимов «Всё…»; без перехвата их нет.
+                                        if root.can-intercept: MenuItem {
                                             title: @tr("Turn on");
                                             activated => { root.proxy-enable(p.id); }
                                         }
@@ -2212,7 +2221,7 @@ export component AppWindow inherits Window {
                                         clip: true;
 
                                         lang-row := HorizontalLayout {
-                                            for opt[i] in [@tr("As in Windows"), "English", "Русский"]: Rectangle {
+                                            for opt[i] in [root.on-windows ? @tr("As in Windows") : @tr("As in system"), "English", "Русский"]: Rectangle {
                                                 horizontal-stretch: 0;
                                                 width: lang-lbl.preferred-width + 24px;
                                                 background: root.language == i
@@ -2266,7 +2275,7 @@ export component AppWindow inherits Window {
                                         spacing: 12px;
 
                                         Text {
-                                            text: @tr("Start at Windows sign-in");
+                                            text: root.on-windows ? @tr("Start at Windows sign-in") : @tr("Start at sign-in");
                                             font-size: 13.5px;
                                             color: P.text;
                                             horizontal-stretch: 1;
@@ -2352,9 +2361,10 @@ export component AppWindow inherits Window {
                                         }
                                     }
 
-                                    Rectangle { height: 1px; background: P.row-line; }
+                                    // Режим при запуске — только если режимов больше одного.
+                                    if root.can-intercept: Rectangle { height: 1px; background: P.row-line; }
 
-                                    HorizontalLayout {
+                                    if root.can-intercept: HorizontalLayout {
                                         spacing: 12px;
                                         padding-top: 4px;
 
@@ -2464,8 +2474,8 @@ export component AppWindow inherits Window {
                                 }
                             }
 
-                            // Секция ЗАЩИТА ОТ УТЕЧЕК — только по кнопке, отдельно от режимов
-                            Rectangle {
+                            // Секция ЗАЩИТА ОТ УТЕЧЕК — только по кнопке, отдельно от режимов. Без перехвата её нет.
+                            if root.can-intercept: Rectangle {
                                 border-width: 1px;
                                 border-color: root.firewall ? #6a4028 : P.line;
                                 border-radius: 8px;
@@ -2520,7 +2530,9 @@ export component AppWindow inherits Window {
                                     }
 
                                     Text {
-                                        text: @tr("What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses Windows filters (WFP); the Windows firewall rules are not changed.");
+                                        text: root.on-windows
+                                            ? @tr("What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses Windows filters (WFP); the Windows firewall rules are not changed.")
+                                            : @tr("What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses nftables rules (iptables if nft is missing); turning it on and off asks for the administrator password. The local network stays open, the router's DNS included.");
                                         font-size: 12px;
                                         color: P.dim;
                                         wrap: word-wrap;

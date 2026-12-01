@@ -4,7 +4,7 @@
 use crate::core::{self, Core, Log};
 use crate::model::*;
 use crate::xrayconf::{self, Caps};
-use crate::{firewall, import, links, paths, updater, winsys};
+use crate::{firewall, import, links, paths, sys, updater};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -85,6 +85,7 @@ impl App {
         if let Some(m) = app.s.start.mode {
             app.s.mode = m;
         }
+        app.s.fit_os();
         app.s.enabled = match app.s.start.on_start {
             OnStart::Enable => true,
             OnStart::Wait => false,
@@ -108,7 +109,7 @@ impl App {
         if let Some(v) = updater::installed().first().cloned() {
             self.s.core_version = Some(v);
             self.save()?;
-            return self.exe().ok_or(t!("no xray.exe", "нет xray.exe").into());
+            return self.exe().ok_or(t!("no Xray executable", "нет файла Xray").into());
         }
         Err(t!(
             "Xray is not installed — Settings → General → \"Check for updates\"",
@@ -119,12 +120,18 @@ impl App {
 
     /// IPv6 в системе (чтение реестра, без запуска процессов).
     pub fn detect_caps(&mut self) {
-        self.caps.ipv6 = winsys::ipv6_enabled();
+        self.caps.ipv6 = sys::ipv6_enabled();
+    }
+
+    /// Возможности для конфига: IPv6 — при запуске приложения; метка соединений — по правам текущего Xray (Linux).
+    fn caps_now(&self) -> Caps {
+        Caps { mark: self.exe().and_then(|e| sys::xray_mark(&e)), ..self.caps }
     }
 
     fn fingerprint(&self) -> String {
         let busy: Vec<u16> = self.busy.keys().copied().collect();
-        format!("{}|{}", serde_json::Value::Array(xrayconf::inbounds(&self.s, self.caps, &busy)), serde_json::Value::Array(xrayconf::outbounds(&self.s)))
+        let caps = self.caps_now();
+        format!("{}|{}", serde_json::Value::Array(xrayconf::inbounds(&self.s, caps, &busy)), serde_json::Value::Array(xrayconf::outbounds_for(&self.s, caps)))
     }
 
     fn busy_list(&self) -> Vec<u16> {
@@ -160,6 +167,10 @@ impl App {
             return Ok(());
         }
         let exe = self.ensure_core()?;
+        // Перехват в Linux: Xray нужны права на сеть — один раз на версию, система спросит пароль администратора.
+        if self.s.needs_tun() && sys::grant_tun_rights(&exe)? {
+            self.log.push(t!("Xray got network rights for interception", "Xray получил права на сеть для перехвата"));
+        }
         // Защита — состояние Windows (её могли снять `--unblock` или вручную): сверка перед запуском, без опроса.
         self.sync_firewall();
         if self.s.firewall {
@@ -199,6 +210,7 @@ impl App {
             }
         }
         let busy = self.busy_list();
+        self.caps = self.caps_now();
         self.core.start(&exe, &self.s, self.caps, &busy)?;
         self.structure = self.fingerprint();
         Ok(())
@@ -275,14 +287,15 @@ impl App {
         let f = paths::run_dir().join("check.json");
         // Со всеми портами, без учёта занятых: при запуске часть может освободиться и попасть в конфиг.
         // Конфиг без части входов тоже верен — проверки полного хватает.
-        core::write_json(&f, &xrayconf::full_config(next, self.caps, &[]))?;
+        core::write_json(&f, &xrayconf::full_config(next, self.caps_now(), &[]))?;
         let r = core::test_config(&exe, &f);
         let _ = std::fs::remove_file(&f);
         r
     }
 
     /// Применить новые настройки целиком: Xray проверил — сохраняем и применяем; нет — ничего не меняется.
-    fn commit(&mut self, next: Settings) -> Result<(), String> {
+    fn commit(&mut self, mut next: Settings) -> Result<(), String> {
+        next.fit_os();
         // Включаемся — Xray нужен сразу (своя копия или из папки пользователя), чтобы проверить до сохранения.
         if next.enabled && !cfg!(test) {
             self.ensure_core()?;
@@ -324,6 +337,9 @@ impl App {
     }
 
     pub fn set_mode(&mut self, mode: Mode) -> Result<String, String> {
+        if !mode.supported() {
+            return Err(tf!("\"{}\" is not available on this system yet", "«{}» в этой системе пока недоступен", mode.title()));
+        }
         let mut next = self.s.clone();
         next.mode = mode;
         if mode.uses_vpn() && next.vpn_tag() == BLOCK {
@@ -753,6 +769,10 @@ impl App {
             self.s.firewall = true;
             self.log.push(t!("leak protection enabled: internet via Xray only", "защита включена: в интернет только через Xray"));
             self.save()?;
+            // Linux: Xray мог получить права только сейчас — перезапуск с меткой соединений (иначе его не пустит).
+            if self.s.enabled && self.core.running() && self.fingerprint() != self.structure {
+                self.restart(false)?;
+            }
             Ok(if self.s.enabled && self.failure.is_none() {
                 t!("Leak protection enabled: internet via Xray only", "Защита включена: в интернет только через Xray").into()
             } else {
@@ -772,7 +792,7 @@ impl App {
         }
     }
 
-    /// Сверка с Windows (фильтры могли снять `--unblock` или вручную). Только чтение WFP.
+    /// Сверка с системой (фильтры могли снять `--unblock` или вручную). Только чтение: WFP / файл в /etc/shuntway.
     pub fn sync_firewall(&mut self) {
         if let Ok(on) = firewall::is_on() {
             if !on {
@@ -781,7 +801,11 @@ impl App {
             if on != self.s.firewall {
                 self.s.firewall = on;
                 let state = if on { t!("on", "стоит") } else { t!("off", "снята") };
-                self.log.push(tf!("leak protection: in Windows it is {state}", "защита: в Windows она {state}"));
+                self.log.push(if cfg!(windows) {
+                    tf!("leak protection: in Windows it is {state}", "защита: в Windows она {state}")
+                } else {
+                    tf!("leak protection: in the system it is {state}", "защита: в системе она {state}")
+                });
                 let _ = self.save();
             }
         }
@@ -790,14 +814,14 @@ impl App {
     // ── Запуск и копия настроек
 
     pub fn set_autostart(&mut self, on: bool) -> Result<(), String> {
-        winsys::set_autostart(on)?;
+        sys::set_autostart(on)?;
         self.s.start.autostart = on;
         self.save()
     }
 
     pub fn set_start(&mut self, on_start: OnStart, mode: Option<Mode>) -> Result<(), String> {
         self.s.start.on_start = on_start;
-        self.s.start.mode = mode;
+        self.s.start.mode = mode.filter(|m| m.supported());
         self.save()
     }
 
@@ -972,9 +996,12 @@ mod tests {
         let mut a = test_app();
         assert!(a.set_mode(Mode::AllVpn).is_err());
         a.s.groups[0].proxies.push(Proxy { id: "nl".into(), name: String::new(), kind: ProxyKind::Socks(ProxyServer { address: "1.1.1.1".into(), port: 1, ..Default::default() }), check: None });
+        // Режим не меняется (кроме приведения к возможностям ОС: в Linux пока только «Только порты»).
+        let mut want = a.s.clone();
+        want.fit_os();
         a.use_as_vpn("nl").unwrap_or_default();
         assert_eq!(a.s.vpn.as_deref(), Some("nl"));
-        assert_eq!(a.s.mode, Mode::PortsPrograms, "режим не меняется");
+        assert_eq!(a.s.mode, want.mode, "режим не меняется");
         assert!(a.s.enabled);
     }
 }

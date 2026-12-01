@@ -288,37 +288,16 @@ where
 }
 
 /// Порт свободен? Нет — кем занят (имя exe), если удалось узнать. Проверять, когда наш Xray остановлен.
-/// Проверяются TCP и UDP (вход Xray открывает оба); диапазоны, зарезервированные Windows (WSL, Hyper-V), — отдельно.
+/// Проверяются TCP и UDP (вход Xray открывает оба); особые причины ОС (диапазоны, зарезервированные Windows) — отдельно.
 pub fn port_busy(listen: &str, port: u16) -> Option<String> {
     let err = match (std::net::TcpListener::bind((listen, port)), std::net::UdpSocket::bind((listen, port))) {
         (Ok(_), Ok(_)) => return None,
         (Err(e), _) | (_, Err(e)) => e,
     };
-    if err.raw_os_error() == Some(10013) {
-        return Some(t!("reserved by Windows (WSL / Hyper-V)", "зарезервирован Windows (WSL / Hyper-V)").into());
+    if let Some(why) = crate::sys::port_error(&err) {
+        return Some(why);
     }
-    Some(port_owner(port).unwrap_or_else(|| t!("another app", "другой программой").into()))
-}
-
-/// Имя процесса, слушающего TCP-порт (таблица соединений Windows).
-pub fn port_owner(port: u16) -> Option<String> {
-    use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
-    let mut size = 0u32;
-    unsafe {
-        let _ = GetExtendedTcpTable(None, &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0);
-        if size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize + 64];
-        if GetExtendedTcpTable(Some(buf.as_mut_ptr() as *mut _), &mut size, false, 2, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0 {
-            return None;
-        }
-        let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-        let rows = std::slice::from_raw_parts(table.table.as_ptr(), table.dwNumEntries as usize);
-        let pid = rows.iter().find(|r| u16::from_be((r.dwLocalPort & 0xffff) as u16) == port)?.dwOwningPid;
-        let exe = crate::procs::snapshot().into_iter().find(|p| p.pid == pid)?.exe;
-        exe.rsplit(['\\', '/']).next().map(str::to_string)
-    }
+    Some(crate::sys::port_owner(port).unwrap_or_else(|| t!("another app", "другой программой").into()))
 }
 
 #[cfg(test)]
@@ -397,7 +376,12 @@ mod tests {
         let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = l.local_addr().unwrap().port();
         let owner = port_busy("127.0.0.1", port).expect("порт занят");
-        assert!(owner.to_ascii_lowercase().ends_with(".exe"), "{owner}");
+        // Windows — имя exe; Linux — имя процесса (`comm`, до 15 знаков): тест идёт из «shuntway-<хеш>».
+        if cfg!(windows) {
+            assert!(owner.to_ascii_lowercase().ends_with(".exe"), "{owner}");
+        } else {
+            assert!(owner.starts_with("shuntway"), "{owner}");
+        }
         drop(l);
         assert!(port_busy("127.0.0.1", port).is_none());
     }

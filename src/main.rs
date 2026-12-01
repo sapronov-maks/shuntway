@@ -11,7 +11,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 use shuntway::app::App;
 use shuntway::model::*;
-use shuntway::{check, core, countries, import, paths, procs, selfupdate, t, tf, updater, winsys, xrayconf};
+use shuntway::{check, core, countries, import, paths, procs, selfupdate, sys, t, tf, updater, xrayconf};
+
+mod tray;
 
 slint::include_modules!();
 
@@ -92,7 +94,7 @@ static XRAY_DIRS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 thread_local! {
     static WIN: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
-    static TRAY: RefCell<Option<tray_icon::TrayIcon>> = const { RefCell::new(None) };
+    static TRAY: RefCell<Option<tray::Tray>> = const { RefCell::new(None) };
     static TRAY_KEY: RefCell<String> = const { RefCell::new(String::new()) };
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
     static PICK_TIMER: slint::Timer = slint::Timer::default();
@@ -528,6 +530,8 @@ fn fill(w: &AppWindow, a: &App) {
     w.set_start_mode(a.s.start.mode.and_then(|m| Mode::ALL.iter().position(|x| *x == m)).map(|i| i as i32).unwrap_or(-1));
     w.set_xray_version(ss(a.s.core_version.clone().unwrap_or_else(|| "—".into())));
     w.set_app_version(ss(selfupdate::VERSION));
+    w.set_can_intercept(sys::CAN_INTERCEPT);
+    w.set_on_windows(cfg!(windows));
     w.set_app_status(ss(match self_latest() {
         Some(r) if selfupdate::is_newer(&r) => tf!("{} available", "доступна {}", r.version),
         Some(_) => t!("latest", "последняя").to_string(),
@@ -595,56 +599,54 @@ fn update_tray(a: &App) {
     if !changed {
         return;
     }
+    let status = match (&a.failure, a.s.enabled) {
+        (_, false) => t!("Off", "Выключено").to_string(),
+        (Some(e), true) => tf!("error: {e}", "ошибка: {e}"),
+        (None, true) => a.s.mode.title().to_string(),
+    };
+    let status = if a.s.firewall { tf!("protected · {status}", "защита · {status}") } else { status };
+    let status = if upd { tf!("{status} · update available", "{status} · есть обновление") } else { status };
+    let tip = format!("Shuntway — {status}");
+    let items = tray_menu(a);
     TRAY.with(|t| {
-        let t = t.borrow();
-        let Some(t) = t.as_ref() else { return };
-        let _ = t.set_icon(Some(tray_icon_image(state)));
-        let status = match (&a.failure, a.s.enabled) {
-            (_, false) => t!("Off", "Выключено").to_string(),
-            (Some(e), true) => tf!("error: {e}", "ошибка: {e}"),
-            (None, true) => a.s.mode.title().to_string(),
-        };
-        let status = if a.s.firewall { tf!("protected · {status}", "защита · {status}") } else { status };
-        let status = if upd { tf!("{status} · update available", "{status} · есть обновление") } else { status };
-        // Подсказка значка в Windows — до 127 знаков.
-        let tip: String = format!("Shuntway — {status}").chars().take(120).collect();
-        let _ = t.set_tooltip(Some(tip));
-        t.set_menu(Some(Box::new(tray_menu(a))));
+        if let Some(t) = t.borrow().as_ref() {
+            t.set(state, &tip, items);
+        }
     });
 }
 
-fn tray_icon_image(state: &str) -> tray_icon::Icon {
-    let bytes: &[u8] = match state {
-        "ok" => include_bytes!("../res/tray-ok.rgba"),
-        "bad" => include_bytes!("../res/tray-bad.rgba"),
-        _ => include_bytes!("../res/tray-off.rgba"),
-    };
-    tray_icon::Icon::from_rgba(bytes.to_vec(), 32, 32).expect("tray icon")
-}
-
-fn tray_menu(a: &App) -> tray_icon::menu::Menu {
-    use tray_icon::menu::*;
-    let m = Menu::new();
-    let _ = m.append(&MenuItem::with_id("open", t!("Open", "Открыть"), true, None));
-    let _ = m.append(&PredefinedMenuItem::separator());
+fn tray_menu(a: &App) -> Vec<tray::Item> {
+    use tray::Item;
+    let item = |id: &str, label: &str| Item::Normal { id: id.into(), label: label.into() };
+    let mut m = vec![item("open", t!("Open", "Открыть")), Item::Separator];
     if a.s.enabled && a.failure.is_some() {
-        let _ = m.append(&MenuItem::with_id("retry", t!("Start again (Xray error)", "Запустить снова (ошибка Xray)"), true, None));
+        m.push(item("retry", t!("Start again (Xray error)", "Запустить снова (ошибка Xray)")));
     }
-    let _ = m.append(&CheckMenuItem::with_id("toggle", t!("On", "Включено"), true, a.s.enabled, None));
-    let _ = m.append(&PredefinedMenuItem::separator());
-    for (i, mode) in Mode::ALL.iter().enumerate() {
-        let _ = m.append(&CheckMenuItem::with_id(format!("mode:{i}"), mode.title(), true, a.s.mode == *mode, None));
+    m.push(Item::Check { id: "toggle".into(), label: t!("On", "Включено").into(), checked: a.s.enabled });
+    // Режимы — только доступные в этой ОС (в Linux пока один — пункт не нужен).
+    let modes: Vec<(usize, &Mode)> = Mode::ALL.iter().enumerate().filter(|(_, m)| m.supported()).collect();
+    if modes.len() > 1 {
+        m.push(Item::Separator);
+        for (i, mode) in modes {
+            m.push(Item::Check { id: format!("mode:{i}"), label: mode.title().into(), checked: a.s.mode == *mode });
+        }
     }
-    let _ = m.append(&PredefinedMenuItem::separator());
-    let _ = m.append(&MenuItem::with_id("quit", t!("Quit", "Выход"), true, None));
+    m.push(Item::Separator);
+    m.push(item("quit", t!("Quit", "Выход")));
     m
 }
 
-fn on_tray_event(ev: tray_icon::TrayIconEvent) {
-    use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
-    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
-        show_window();
-    }
+/// Событие значка — из потока трея; разбирается в цикле окна.
+fn on_tray(ev: tray::Event) {
+    let _ = slint::invoke_from_event_loop(move || match ev {
+        tray::Event::Open => show_window(),
+        tray::Event::Menu(id) => on_menu_event(&id),
+    });
+}
+
+/// Есть ли куда спрятать окно: значок в трее создан и рабочий стол его показывает.
+fn tray_available() -> bool {
+    TRAY.with(|t| t.borrow().as_ref().is_some_and(|t| t.available()))
 }
 
 fn on_menu_event(id: &str) {
@@ -1033,9 +1035,24 @@ fn install_version(rel: &updater::Release) -> Result<String, String> {
 
 // ── Файлы и буфер обмена
 
-fn file_dialog(save: bool, filter: &str, title: &str, default_name: &str) -> Option<String> {
+/// Какие файлы выбирать в диалоге.
+#[derive(Clone, Copy)]
+enum Files {
+    /// Копия настроек (*.json).
+    Settings,
+    /// Программа (*.exe в Windows; в Linux — любой файл).
+    Program,
+}
+
+/// Диалог «Открыть» / «Сохранить»; выбранный путь — в `then` (в цикле окна). Отмена — `then` не вызывается.
+#[cfg(windows)]
+fn file_dialog(save: bool, files: Files, title: &str, default_name: &str, then: impl FnOnce(String) + Send + 'static) {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::*;
+    let filter = match files {
+        Files::Settings => format!("{}\0*.json\0\0", t!("Settings (*.json)", "Настройки (*.json)")),
+        Files::Program => format!("{}\0*.exe\0\0", t!("Apps (*.exe)", "Программы (*.exe)")),
+    };
     let mut buf = [0u16; 1024];
     for (i, c) in default_name.encode_utf16().enumerate().take(buf.len() - 1) {
         buf[i] = c;
@@ -1053,23 +1070,40 @@ fn file_dialog(save: bool, filter: &str, title: &str, default_name: &str) -> Opt
         Flags: if save { OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR } else { OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR },
         ..Default::default()
     };
-    unsafe {
-        let ok = if save { GetSaveFileNameW(&mut ofn).as_bool() } else { GetOpenFileNameW(&mut ofn).as_bool() };
-        if ok {
-            let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
-            return Some(String::from_utf16_lossy(&buf[..len]));
-        }
+    // Диалог Windows модальный и сам крутит сообщения окна — можно звать прямо из цикла окна.
+    let ok = unsafe { if save { GetSaveFileNameW(&mut ofn).as_bool() } else { GetOpenFileNameW(&mut ofn).as_bool() } };
+    if ok {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        then(String::from_utf16_lossy(&buf[..len]));
     }
-    None
 }
 
-fn browse_exe() -> Option<String> {
-    let filter = format!("{}\0*.exe\0\0", t!("Apps (*.exe)", "Программы (*.exe)"));
-    file_dialog(false, &filter, t!("Select app", "Выберите программу"), "")
+/// Диалог «Открыть» / «Сохранить» через XDG Desktop Portal — окно своего рабочего стола (GNOME, KDE, Cinnamon…).
+/// В отдельном потоке: пока диалог открыт, окно приложения перерисовывается и не «зависает».
+#[cfg(not(windows))]
+fn file_dialog(save: bool, files: Files, title: &str, default_name: &str, then: impl FnOnce(String) + Send + 'static) {
+    let mut d = rfd::FileDialog::new().set_title(title);
+    if let Files::Settings = files {
+        d = d.add_filter(t!("Settings (*.json)", "Настройки (*.json)"), &["json"]);
+    }
+    if !default_name.is_empty() {
+        d = d.set_file_name(default_name);
+    }
+    std::thread::spawn(move || {
+        let picked = if save { d.save_file() } else { d.pick_file() };
+        if let Some(p) = picked {
+            let p = p.to_string_lossy().to_string();
+            let _ = slint::invoke_from_event_loop(move || then(p));
+        }
+    });
+}
+
+fn browse_exe(then: impl FnOnce(String) + Send + 'static) {
+    file_dialog(false, Files::Program, t!("Select app", "Выберите программу"), "", then);
 }
 
 fn copy(text: String) {
-    match winsys::set_clipboard(&text) {
+    match sys::set_clipboard(&text) {
         Ok(()) => show_message(tf!("Copied: {}", "Скопировано: {}", mask_password(&text)), false),
         Err(e) => show_message(e, true),
     }
@@ -1228,6 +1262,7 @@ fn picker_program() -> Option<Program> {
 
 /// «Указать окно»: ждём клика по окну другой программы — без ограничения по времени, Esc — отмена.
 /// Пока ждём, раз в 50 мс смотрим кнопку мыши (только в это время; потом таймер останавливается).
+#[cfg(windows)]
 fn start_pick_window() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
     let down = |vk: u16| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
@@ -1258,6 +1293,14 @@ fn start_pick_window() {
     });
 }
 
+/// «Указать окно» — только Windows: в Wayland приложение не видит чужих окон и курсора. Кнопки в Linux нет
+/// (программ без перехвата нет); вызов — на случай, если окно её всё же покажет.
+#[cfg(not(windows))]
+fn start_pick_window() {
+    show_message(t!("Not available on this system: pick the app from the list or browse to its file", "В этой системе нельзя: выберите программу из списка или укажите её файл").into(), true);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 fn pick_window_pid(pid: u32) {
     let snap = procs::snapshot();
     let exe = snap.iter().find(|p| p.pid == pid).map(|p| p.exe.clone()).unwrap_or_default();
@@ -1751,7 +1794,7 @@ fn build_window() -> AppWindow {
                     Ok(Some(addr)) => {
                         close_dialog();
                         let host = addr.replacen("0.0.0.0", "127.0.0.1", 1);
-                        match winsys::set_clipboard(&host) {
+                        match sys::set_clipboard(&host) {
                             Ok(()) => show_message(tf!("Port created, {host} copied", "Порт создан, {host} скопирован"), false),
                             Err(e) => show_message(tf!("Port created ({host}), failed to copy: {e}", "Порт создан ({host}), но не скопирован: {e}"), true),
                         }
@@ -1783,7 +1826,7 @@ fn build_window() -> AppWindow {
             }
         });
         if let Some(d) = dir.filter(|d| !d.is_empty()) {
-            let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+            sys::open_folder(&d);
         }
     });
     w.on_program_delete(|i| act(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into())));
@@ -1836,17 +1879,17 @@ fn build_window() -> AppWindow {
         with_win(picker_fill);
     });
     w.on_add_file(|| {
-        if let Some(f) = browse_exe() {
+        browse_exe(|f| {
             UI.with(|u| {
                 let shared = procs::is_shared_exe(&f);
                 let hint = if shared { t!("will also match other apps", "поймает и другие программы") } else { t!("file", "файл") };
                 u.borrow_mut().picker.caught.push((f, hint.into(), shared, true));
             });
             with_win(picker_fill);
-        }
+        });
     });
     w.on_browse_exe(|| {
-        if let Some(f) = browse_exe() {
+        browse_exe(|f| {
             UI.with(|u| {
                 let mut u = u.borrow_mut();
                 let p = &mut u.picker;
@@ -1856,7 +1899,7 @@ fn build_window() -> AppWindow {
                 picker_from_exe(p, &f, &root);
             });
             with_win(picker_fill);
-        }
+        });
     });
     w.on_pick_window(start_pick_window);
     w.on_target_changed(|key| {
@@ -1993,11 +2036,19 @@ fn build_window() -> AppWindow {
     w.on_set_firewall(|on| {
         if on {
             open_confirm(
-                t!(
-                    "Enable leak protection? While it is on, internet is routed via Xray only: if Xray crashes, the app is off or closed, there will be no internet (local network still works). Disable using the same switch.",
-                    "Включить защиту от утечек? Пока она включена, в интернет можно только через Xray: если Xray упал, приложение выключено или закрыто — интернета не будет (локальная сеть работает). Снять — этим же переключателем.",
-                )
-                .into(),
+                if cfg!(windows) {
+                    t!(
+                        "Enable leak protection? While it is on, internet is routed via Xray only: if Xray crashes, the app is off or closed, there will be no internet (local network still works). Disable using the same switch.",
+                        "Включить защиту от утечек? Пока она включена, в интернет можно только через Xray: если Xray упал, приложение выключено или закрыто — интернета не будет (локальная сеть работает). Снять — этим же переключателем.",
+                    )
+                    .into()
+                } else {
+                    t!(
+                        "Enable leak protection? While it is on, internet is routed via Xray only: if Xray crashes, the app is off or closed, there will be no internet (local network still works). The system will ask for the administrator password. Disable using the same switch.",
+                        "Включить защиту от утечек? Пока она включена, в интернет можно только через Xray: если Xray упал, приложение выключено или закрыто — интернета не будет (локальная сеть работает). Система спросит пароль администратора. Снять — этим же переключателем.",
+                    )
+                    .into()
+                },
                 Ctx::FirewallOn,
             );
         } else {
@@ -2008,7 +2059,11 @@ fn build_window() -> AppWindow {
         act(move |a| {
             a.set_autostart(on).map(|_| {
                 if on {
-                    t!("Will start on Windows logon", "Будет запускаться при входе в Windows").into()
+                    if cfg!(windows) {
+                        t!("Will start on Windows logon", "Будет запускаться при входе в Windows").into()
+                    } else {
+                        t!("Will start on sign-in", "Будет запускаться при входе в систему").into()
+                    }
                 } else {
                     t!("Autostart disabled", "Автозапуск выключен").into()
                 }
@@ -2063,18 +2118,16 @@ fn build_window() -> AppWindow {
         })
     });
     w.on_export_settings(|| {
-        let filter = format!("{}\0*.json\0\0", t!("Settings (*.json)", "Настройки (*.json)"));
-        if let Some(path) = file_dialog(true, &filter, t!("Save settings backup", "Сохранить копию настроек"), "shuntway-settings.json") {
+        file_dialog(true, Files::Settings, t!("Save settings backup", "Сохранить копию настроек"), "shuntway-settings.json", |path| {
             let r = app().export(std::path::Path::new(&path));
             match r {
                 Ok(()) => show_message(tf!("Saved: {path}", "Сохранено: {path}"), false),
                 Err(e) => show_message(e, true),
             }
-        }
+        });
     });
     w.on_import_settings(|| {
-        let filter = format!("{}\0*.json\0\0", t!("Settings (*.json)", "Настройки (*.json)"));
-        if let Some(path) = file_dialog(false, &filter, t!("Load settings backup", "Загрузить копию настроек"), "") {
+        file_dialog(false, Files::Settings, t!("Load settings backup", "Загрузить копию настроек"), "", |path| {
             open_confirm(
                 tf!(
                     "Load {path}? All groups, proxies, ports, apps, and sites will be replaced.",
@@ -2082,7 +2135,7 @@ fn build_window() -> AppWindow {
                 ),
                 Ctx::Import(path.into()),
             );
-        }
+        });
     });
 
     // Журнал
@@ -2097,6 +2150,11 @@ fn build_window() -> AppWindow {
     });
 
     w.window().on_close_requested(|| {
+        // Трея нет (чистый GNOME) — спрятать окно некуда: оно сворачивается, приложение и Xray работают дальше.
+        if !tray_available() && !offscreen() {
+            minimize_window();
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
         // Закрытое окно уничтожается — в трее остаются только иконка и Xray; «Указать окно» больше не ждёт.
         PICK_TIMER.with(|t| t.stop());
         slint::Timer::single_shot(Duration::from_millis(50), || {
@@ -2107,20 +2165,24 @@ fn build_window() -> AppWindow {
     w
 }
 
-/// Галочки «Автозапуск» и «Защита от утечек» — по Windows (задачу и фильтры могли снять вручную). Один запрос
-/// `schtasks` и одно чтение WFP, только когда открыты «Настройки → Общие»; в фоне не опрашиваем.
+/// Галочки «Автозапуск» и «Защита от утечек» — по системе (задачу, файл автозапуска и фильтры могли снять вручную).
+/// Один запрос (`schtasks` / чтение файла) и одно чтение WFP, только когда открыты «Настройки → Общие»; в фоне не опрашиваем.
 fn sync_autostart() {
     std::thread::spawn(|| {
         {
             // Под блокировкой: переключатели не вклинятся между запросом и записью.
             let mut a = app();
             a.sync_firewall();
-            if let Some(on) = winsys::autostart_on() {
+            if let Some(on) = sys::autostart_on() {
                 if a.s.start.autostart != on {
                     a.s.start.autostart = on;
                     let _ = a.save();
-                    let st = if on { t!("task exists", "есть задача") } else { t!("no task", "задачи нет") };
-                    a.log.push(tf!("autostart: in Task Scheduler {st}", "автозапуск: в Планировщике {st}"));
+                    let st = if on { t!("on", "включён") } else { t!("off", "выключен") };
+                    a.log.push(if cfg!(windows) {
+                        tf!("autostart: in Task Scheduler it is {st}", "автозапуск: в Планировщике он {st}")
+                    } else {
+                        tf!("autostart: in the system it is {st}", "автозапуск: в системе он {st}")
+                    });
                 }
             }
         }
@@ -2156,6 +2218,7 @@ fn show_window() {
 }
 
 /// Окно — поверх остальных (клик по значку в трее даёт приложению право вывести окно вперёд).
+#[cfg(windows)]
 fn bring_to_front() {
     use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, IsIconic};
     unsafe {
@@ -2172,6 +2235,7 @@ fn bring_to_front() {
 
 /// Главное окно приложения: окно верхнего уровня этого процесса с заголовком «Shuntway» (по одному заголовку
 /// нашлась бы и чужая папка или вкладка с таким именем).
+#[cfg(windows)]
 fn own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
@@ -2197,6 +2261,7 @@ fn own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
 }
 
 /// Свернуть главное окно (на время «Указать окно»: иначе оно закрывает нужную программу).
+#[cfg(windows)]
 fn minimize_window() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
     if offscreen() {
@@ -2209,7 +2274,26 @@ fn minimize_window() {
     }
 }
 
+/// Окно — вперёд: развернуть, если свёрнуто. Поднять поверх других в Wayland может только сам рабочий стол — он
+/// делает это сам, когда окно показывается по клику в трее.
+#[cfg(not(windows))]
+fn bring_to_front() {
+    with_win(|w| w.window().set_minimized(false));
+}
+
+#[cfg(not(windows))]
+fn minimize_window() {
+    if !offscreen() {
+        with_win(|w| w.window().set_minimized(true));
+    }
+}
+
+/// Заголовок окна в Linux рисует рабочий стол (по своей теме) — менять нечего.
+#[cfg(not(windows))]
+fn dark_title_bar() {}
+
 /// Тёмный заголовок окна, как у Windows 11 в тёмной теме.
+#[cfg(windows)]
 fn dark_title_bar() {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
     unsafe {
@@ -2222,28 +2306,11 @@ fn dark_title_bar() {
     }
 }
 
-fn single_instance() -> bool {
-    use windows::core::w;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
-    unsafe {
-        let Ok(h) = CreateMutexW(None, true, w!("Local\\Shuntway-single")) else { return false };
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            // Закрыть свою ручку: иначе мьютекс жил бы и после выхода первого экземпляра (ожидание `--updated`).
-            let _ = windows::Win32::Foundation::CloseHandle(h);
-            return false;
-        }
-        // Мьютекс держим до конца процесса: ручку не закрываем (HANDLE сам не закрывается, Windows закроет при выходе).
-        let _ = h;
-    }
-    true
-}
-
 /// После обновления новая версия ждёт, пока старая выйдет (она останавливает Xray и освобождает порты и канал).
 fn single_instance_wait(wait: Duration) -> bool {
     let until = std::time::Instant::now() + wait;
     loop {
-        if single_instance() {
+        if sys::single_instance() {
             return true;
         }
         if std::time::Instant::now() >= until {
@@ -2263,13 +2330,10 @@ fn main() {
     let updated = std::env::args().any(|a| a == "--updated");
     if !single_instance_wait(if updated { Duration::from_secs(30) } else { Duration::ZERO }) {
         // Уже запущено — показать окно первого экземпляра.
-        if let Ok(mut p) = std::fs::OpenOptions::new().read(true).write(true).open(winsys::PIPE) {
-            use std::io::Write;
-            let _ = writeln!(p, "{}", serde_json::json!({ "cmd": "show" }));
-        }
+        sys::send(&serde_json::json!({ "cmd": "show" }));
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Some(exe) = sys::self_exe() {
         selfupdate::cleanup(&exe);
         EXE.set(exe).ok();
     }
@@ -2286,7 +2350,7 @@ fn main() {
     });
 
     // Канал «показать окно» для второго запуска.
-    let pipe = winsys::serve_pipe(|req| {
+    let pipe = sys::serve(|req| {
         // `--unblock` при работающем приложении: снять ещё раз под блокировкой App — если в этот момент шёл запуск
         // Xray и он успел вернуть фильтры, они снимутся после него.
         if req["cmd"] == "unblock" {
@@ -2339,14 +2403,7 @@ fn main() {
     });
 
     // Трей: события будят приложение сами — без опроса.
-    tray_icon::TrayIconEvent::set_event_handler(Some(|ev| {
-        let _ = slint::invoke_from_event_loop(move || on_tray_event(ev));
-    }));
-    tray_icon::menu::MenuEvent::set_event_handler(Some(|ev: tray_icon::menu::MenuEvent| {
-        let _ = slint::invoke_from_event_loop(move || on_menu_event(ev.id.0.as_str()));
-    }));
-    let tray = tray_icon::TrayIconBuilder::new().with_icon(tray_icon_image("off")).with_tooltip("Shuntway").with_menu_on_left_click(false).build();
-    match tray {
+    match tray::Tray::create(on_tray) {
         Ok(t) => TRAY.with(|x| *x.borrow_mut() = Some(t)),
         Err(e) => app().log.push(tf!("failed to create tray icon: {e}", "значок в трее не создан: {e}")),
     }
@@ -2355,6 +2412,15 @@ fn main() {
 
     if !tray_only {
         show_window();
+    } else if !tray_available() {
+        // Автозапуск «в трей», а трея у рабочего стола нет (чистый GNOME): окно — свёрнутым, иначе приложение
+        // работало бы невидимо и без способа открыть его, кроме второго запуска.
+        app().log.push(t!(
+            "no system tray: the window is minimized instead (GNOME: AppIndicator extension adds the tray)",
+            "трея нет: окно свёрнуто (в GNOME трей даёт расширение AppIndicator)",
+        ));
+        show_window();
+        minimize_window();
     }
     // Служебное: `--shot=путь.bmp [--page=N] [--settings-page=N] [--dialog=N]` — снимок окна для проверки вида.
     if let Some(path) = std::env::args().find_map(|a| a.strip_prefix("--shot=").map(String::from)) {
@@ -2381,29 +2447,40 @@ fn main() {
     app().core.stop();
 }
 
-/// `shuntway.exe --unblock`: запасной выход — снять защиту от утечек, даже если окно не открывается.
+/// `shuntway --unblock`: запасной выход — снять защиту от утечек, даже если окно не открывается.
 fn unblock() {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
     shuntway::i18n::set(App::saved_language());
     let r = shuntway::firewall::disable();
     if r.is_ok() {
         // Работает ли приложение: да — пусть сверится само; нет — поправить файл настроек.
-        match std::fs::OpenOptions::new().read(true).write(true).open(winsys::PIPE) {
-            Ok(mut p) => {
-                use std::io::Write;
-                let _ = writeln!(p, "{}", serde_json::json!({ "cmd": "unblock" }));
-            }
-            Err(_) => App::load().sync_firewall(),
+        if !sys::send(&serde_json::json!({ "cmd": "unblock" })) {
+            App::load().sync_firewall();
         }
     }
-    let (text, icon) = match &r {
-        Ok(()) => (t!("Leak protection disabled: internet is now direct.", "Защита от утечек снята: интернет работает напрямую.").to_string(), MB_ICONINFORMATION),
-        Err(e) => (tf!("Failed to disable leak protection: {e}", "Не удалось снять защиту: {e}"), MB_ICONERROR),
-    };
+    match &r {
+        Ok(()) => notify(t!("Leak protection disabled: internet is now direct.", "Защита от утечек снята: интернет работает напрямую."), false),
+        Err(e) => notify(&tf!("Failed to disable leak protection: {e}", "Не удалось снять защиту: {e}"), true),
+    }
+}
+
+/// Сообщение без окна приложения (`--unblock`): окно Windows; в Linux — в терминал, из которого запустили.
+#[cfg(windows)]
+fn notify(text: &str, bad: bool) {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};
     let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let c: Vec<u16> = "Shuntway".encode_utf16().chain([0]).collect();
+    let icon = if bad { MB_ICONERROR } else { MB_ICONINFORMATION };
     unsafe { MessageBoxW(None, PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MB_OK | icon) };
+}
+
+#[cfg(not(windows))]
+fn notify(text: &str, bad: bool) {
+    if bad {
+        eprintln!("Shuntway: {text}");
+    } else {
+        println!("Shuntway: {text}");
+    }
 }
 
 /// Снимок окна в BMP (32 бит) — только для проверки вида (`--shot=`).
