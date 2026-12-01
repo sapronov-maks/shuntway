@@ -2,15 +2,27 @@
 name = "shuntway"
 version = "0.1.2"
 edition = "2021"
-description = "Lightweight Xray client for Windows: every app, port and site gets its own exit"
+description = "Lightweight Xray client for Windows (and a Linux server without a window): every app, port and site gets its own exit"
 license = "GPL-3.0-only"
 repository = "https://github.com/sapronov-maks/shuntway"
 publish = false
 build = "build.rs"
 
+[features]
+default = ["gui"]
+# Окно и трей. Без них собирается только консоль (сервер без графики):
+# `cargo build --release --no-default-features --bin shuntway-cli`.
+gui = ["dep:slint", "dep:slint-build", "dep:tray-icon", "dep:embed-resource", "dep:ksni", "dep:arboard", "dep:rfd"]
+
 [[bin]]
 name = "shuntway"
 path = "src/main.rs"
+required-features = ["gui"]
+
+# Консоль: команды запущенной Shuntway (отдельной загрузкой в выпуске).
+[[bin]]
+name = "shuntway-cli"
+path = "src/cli.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -23,10 +35,18 @@ ureq = { version = "2", features = ["json", "socks-proxy"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "0.26"
 zip = { version = "2", default-features = false, features = ["deflate"] }
-slint = { version = "1.17", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"] }
-tray-icon = "0.21"
+slint = { version = "1.17", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software"], optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# Окно в Linux: трей (StatusNotifierItem по D-Bus — KDE, Cinnamon, XFCE, MATE, GNOME с AppIndicator), буфер обмена
+# (Wayland и X11), выбор файла (портал рабочего стола).
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"], optional = true }
+arboard = { version = "3", default-features = false, features = ["wayland-data-control"], optional = true }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.21", optional = true }
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -59,8 +79,8 @@ windows = { version = "0.58", features = [
 ] }
 
 [build-dependencies]
-slint-build = "1.17"
-embed-resource = "3"
+slint-build = { version = "1.17", optional = true }
+embed-resource = { version = "3", optional = true }
 
 [profile.release]
 opt-level = "s"

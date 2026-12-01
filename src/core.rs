@@ -1,5 +1,5 @@
-//! Запуск Xray: свой процесс в Job Object (умирает вместе с приложением), журнал — в кольцевой буфер,
-//! правила на лету — `xray api adrules` целым списком.
+//! Запуск Xray: свой процесс в Job Object (умирает вместе с приложением; в Linux — `sys::spawn_tied`), журнал —
+//! в кольцевой буфер, правила на лету — `xray api adrules` целым списком.
 
 use crate::model::Settings;
 use crate::paths;
@@ -7,7 +7,10 @@ use crate::xrayconf::{self, Caps};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::thread::JoinHandle;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(target_os = "linux")]
+use crate::sys::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -37,7 +40,10 @@ impl Log {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::sys::clock;
 /// Время ЧЧ:ММ:СС по местному времени Windows.
+#[cfg(windows)]
 pub fn clock() -> String {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     format!("{:02}:{:02}:{:02}", t.wHour, t.wMinute, t.wSecond)
@@ -95,16 +101,17 @@ impl Core {
         self.stop();
         let cfg = paths::config_file();
         write_json(&cfg, &xrayconf::full_config(s, caps, busy))?;
-        let mut child = Command::new(exe)
-            .args(["run", "-c"])
-            .arg(&cfg)
-            .current_dir(exe.parent().unwrap_or(Path::new(".")))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"))?;
+        let mut child = spawn(
+            Command::new(exe)
+                .args(["run", "-c"])
+                .arg(&cfg)
+                .current_dir(exe.parent().unwrap_or(Path::new(".")))
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW),
+        )
+        .map_err(|e| tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"))?;
         let job = Job::new().and_then(|j| j.assign(&child).map(|_| j));
         if let Err(e) = &job {
             self.log.push(tf!("Job Object: {e} — Xray may outlive the app", "Job Object: {e} — Xray может пережить приложение"));
@@ -317,7 +324,11 @@ pub fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), String> {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let tmp = path.with_extension("tmp");
+    #[cfg(windows)]
     std::fs::write(&tmp, serde_json::to_vec_pretty(v).unwrap()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    // В Linux файлы общей папки видны всем пользователям: настройки и конфиг Xray (в них ключи) — только владельцу.
+    #[cfg(target_os = "linux")]
+    crate::sys::write_private(&tmp, &serde_json::to_vec_pretty(v).unwrap()).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -368,15 +379,16 @@ pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate
     if let Err(e) = write_json(&cfg, &conf) {
         return fail(e);
     }
-    let spawned = Command::new(exe)
-        .args(["run", "-c"])
-        .arg(&cfg)
-        .current_dir(exe.parent().unwrap_or(Path::new(".")))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let spawned = spawn(
+        Command::new(exe)
+            .args(["run", "-c"])
+            .arg(&cfg)
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW),
+    );
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -540,15 +552,16 @@ fn start_check_xray(exe: Option<&Path>, items: &[(String, crate::model::ProxyKin
     let conf = serde_json::json!({ "log": { "loglevel": "none" }, "inbounds": inbounds, "outbounds": outbounds, "routing": { "rules": rules } });
     let cfg = paths::run_dir().join(format!("check-group-{}.json", ports[0]));
     write_json(&cfg, &conf)?;
-    let spawned = Command::new(exe)
-        .args(["run", "-c"])
-        .arg(&cfg)
-        .current_dir(exe.parent().unwrap_or(Path::new(".")))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let spawned = spawn(
+        Command::new(exe)
+            .args(["run", "-c"])
+            .arg(&cfg)
+            .current_dir(exe.parent().unwrap_or(Path::new(".")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW),
+    );
     let mut c = match spawned {
         Ok(c) => c,
         Err(e) => {
@@ -579,11 +592,40 @@ fn start_check_xray(exe: Option<&Path>, items: &[(String, crate::model::ProxyKin
     Ok((c, ports, job))
 }
 
+/// Запуск Xray. В Windows его к Shuntway привязывает Job Object (после запуска); в Linux — сам запуск.
+#[cfg(windows)]
+fn spawn(c: &mut Command) -> std::io::Result<Child> {
+    c.spawn()
+}
+
+#[cfg(target_os = "linux")]
+fn spawn(c: &mut Command) -> std::io::Result<Child> {
+    crate::sys::spawn_tied(c)
+}
+
+/// В Linux Xray привязан к Shuntway уже при запуске (`sys::spawn_tied`): отдельного объекта нет.
+#[cfg(target_os = "linux")]
+struct Job;
+
+#[cfg(target_os = "linux")]
+impl Job {
+    fn new() -> Result<Job, String> {
+        Ok(Job)
+    }
+
+    fn assign(&self, _child: &Child) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Job Object с «убить всех при закрытии»: Xray не переживёт приложение, даже если оно упадёт.
+#[cfg(windows)]
 struct Job(windows::Win32::Foundation::HANDLE);
 
+#[cfg(windows)]
 unsafe impl Send for Job {}
 
+#[cfg(windows)]
 impl Job {
     fn new() -> Result<Job, String> {
         use windows::Win32::System::JobObjects::*;
@@ -606,6 +648,7 @@ impl Job {
     }
 }
 
+#[cfg(windows)]
 impl Drop for Job {
     fn drop(&mut self) {
         unsafe {

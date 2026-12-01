@@ -10,7 +10,7 @@
 //!
 //! Собственные запросы Shuntway к DNS-серверам идут мимо перехвата (правило «сама Shuntway — напрямую»).
 
-use crate::winsys::DnsServer;
+use crate::sys::DnsServer;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -200,6 +200,10 @@ fn ask_direct(servers: &[DnsServer], q: &[u8]) -> Option<Vec<u8>> {
 
 fn ask_udp(q: &[u8], ip: IpAddr) -> Option<Vec<u8>> {
     let sock = UdpSocket::bind(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }).ok()?;
+    // Linux: запрос самой Shuntway — с меткой, иначе перенаправление DNS программ вернуло бы его сюда же (без прав
+    // на метку перенаправление и так не поставить).
+    #[cfg(target_os = "linux")]
+    let _ = crate::sys::mark_socket(std::os::fd::AsRawFd::as_raw_fd(&sock));
     sock.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
     sock.send_to(q, (ip, 53)).ok()?;
     let mut buf = [0u8; 4096];
@@ -213,7 +217,10 @@ fn ask_udp(q: &[u8], ip: IpAddr) -> Option<Vec<u8>> {
 }
 
 fn ask_tcp(q: &[u8], ip: IpAddr) -> Option<Vec<u8>> {
+    #[cfg(windows)]
     let mut c = TcpStream::connect_timeout(&SocketAddr::new(ip, 53), Duration::from_secs(2)).ok()?;
+    #[cfg(target_os = "linux")]
+    let mut c = crate::sys::connect_marked(SocketAddr::new(ip, 53), Duration::from_secs(2)).ok()?;
     c.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     let mut out = (q.len() as u16).to_be_bytes().to_vec();
     out.extend_from_slice(q);
@@ -410,7 +417,7 @@ mod tests {
     #[test]
     #[ignore]
     fn live_dns() {
-        let servers = crate::winsys::dns_servers();
+        let servers = crate::sys::dns_servers();
         let a = ask_direct(&servers, &query("www.cloudflare.com", 1)).expect("ответ");
         println!("{servers:?} → {:?}", answer_ips(&a));
         assert!(!answer_ips(&a).is_empty());

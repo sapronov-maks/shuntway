@@ -1,11 +1,11 @@
 //! Состояние приложения и действия: настройки, включение и режимы, Xray, группы, прокси, порты, программы,
-//! сайты, копия настроек. Интерфейс только вызывает эти функции. В фоне ничего не делается: всё — по действию.
+//! сайты, копия настроек. Окно и консоль только вызывают эти функции; само по себе (по расписанию) — `engine.rs`.
 
 use crate::core::{self, Core, Log};
 use crate::model::*;
 use crate::xrayconf::{self, Caps};
 use crate::subscription::{self, Fetched, Subscription};
-use crate::{firewall, import, links, paths, updater, winsys};
+use crate::{firewall, import, links, paths, sys, updater};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -138,7 +138,7 @@ impl App {
     pub fn detect_caps(&mut self) {
         // IPv6 у перехвата — только если он реально есть (а не просто включён в Windows): иначе программы пойдут по
         // IPv6, которого у провайдера нет, — и не откроется ничего.
-        self.caps.ipv6 = winsys::ipv6_enabled() && winsys::ipv6_internet();
+        self.caps.ipv6 = sys::ipv6_enabled() && sys::ipv6_internet();
     }
 
     /// DNS Shuntway: нужен — запустить (если ещё нет), выдать входы к выходам, обновить план; не нужен — остановить.
@@ -191,7 +191,7 @@ impl App {
             sites,
             direct,
             default: Some(if s.mode.uses_vpn() { route(s.vpn_tag()) } else { crate::dns::Route::Direct }),
-            servers: winsys::dns_servers(),
+            servers: sys::dns_servers(),
             block_bypass: s.block_dns_bypass,
         };
         if let Ok(mut p) = self.dns_plan.write() {
@@ -246,6 +246,8 @@ impl App {
 
     /// Запуск (или перезапуск) Xray: старый останавливается, порты проверяются, занятые пропускаются.
     pub fn start(&mut self) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", not(test)))]
+        linux_limits(&self.s)?;
         self.restart(true)
     }
 
@@ -278,6 +280,15 @@ impl App {
             return Ok(());
         }
         let exe = self.ensure_core()?;
+        // Linux, окно: для перехвата — та же версия Xray, но с правами на сеть, из системной папки (её ставит
+        // системный помощник из официального выпуска: пользователь не может её подменить).
+        #[cfg(target_os = "linux")]
+        let exe = if self.s.needs_tun() && !sys::is_root() {
+            let version = self.s.core_version.clone().ok_or(t!("Xray version is unknown — Settings → General → \"Check for updates\"", "версия Xray неизвестна — Настройки → Общие → «Проверить обновления»"))?;
+            crate::helper::xray(&version)?
+        } else {
+            exe
+        };
         // Защита — состояние Windows (её могли снять `--unblock` или вручную): сверка перед запуском, без опроса.
         self.sync_firewall();
         if self.s.firewall {
@@ -327,6 +338,9 @@ impl App {
         // Сеть могла смениться (другой Wi-Fi, кабель, пробуждение) — IPv6 и DNS-серверы смотрим перед каждым запуском.
         self.detect_caps();
         self.prepare_dns()?;
+        // Linux: метка на соединениях Xray — только если он может её ставить (root или права на сеть).
+        #[cfg(target_os = "linux")]
+        sys::set_xray_marks(sys::net_rights(&exe));
         self.core.start(&exe, &self.s, self.caps, &busy)?;
         self.live = Some(xrayconf::full_config(&self.s, self.caps, &busy));
         Ok(())
@@ -453,6 +467,8 @@ impl App {
 
     /// Применить новые настройки целиком: Xray проверил — сохраняем и применяем; нет — ничего не меняется.
     fn commit(&mut self, next: Settings) -> Result<(), String> {
+        #[cfg(all(target_os = "linux", not(test)))]
+        linux_limits(&next)?;
         // Включаемся — Xray нужен сразу (своя копия или из папки пользователя), чтобы проверить до сохранения.
         if next.enabled && !cfg!(test) {
             self.ensure_core()?;
@@ -1272,9 +1288,9 @@ impl App {
         let Some(l) = &p.launch else { return Vec::new() };
         let file: String = p.name.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
         let file = format!("{} Shuntway.lnk", file.trim());
-        let mut v: Vec<PathBuf> = winsys::shell_folder(true).map(|d| d.join(&file)).into_iter().collect();
+        let mut v: Vec<PathBuf> = sys::shell_folder(true).map(|d| d.join(&file)).into_iter().collect();
         if l.start_menu {
-            v.extend(winsys::shell_folder(false).map(|d| d.join(&file)));
+            v.extend(sys::shell_folder(false).map(|d| d.join(&file)));
         }
         v
     }
@@ -1295,7 +1311,7 @@ impl App {
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
         let desc = tf!("{} via Shuntway", "{} через Shuntway", p.name);
         for f in &want {
-            winsys::create_shortcut(f, &me, &format!("--run \"{}\"", p.name), Path::new(&l.exe), &desc)?;
+            sys::create_shortcut(f, &me, &format!("--run \"{}\"", p.name), Path::new(&l.exe), &desc)?;
         }
         self.log.push(tf!("shortcut \"{} Shuntway\" created", "ярлык «{} Shuntway» создан", p.name));
         Ok(!want.is_empty())
@@ -1393,19 +1409,19 @@ impl App {
         let name = xrayconf::TUN_NAME;
         if !want.is_empty() {
             for _ in 0..50 {
-                if winsys::adapter_exists(name) {
+                if sys::adapter_exists(name) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
         for (ip, bits) in self.routes.difference(&want).copied().collect::<Vec<_>>() {
-            let _ = winsys::route(name, ip, bits, false);
+            let _ = sys::route(name, ip, bits, false);
             self.routes.remove(&(ip, bits));
         }
         let mut errors = Vec::new();
         for (ip, bits) in want.difference(&self.routes).copied().collect::<Vec<_>>() {
-            match winsys::route(name, ip, bits, true) {
+            match sys::route(name, ip, bits, true) {
                 Ok(()) => {
                     self.routes.insert((ip, bits));
                 }
@@ -1424,6 +1440,11 @@ impl App {
     fn sync_guard(&mut self) -> Result<(), String> {
         if cfg!(test) {
             return Ok(());
+        }
+        // Linux: куда перенаправлять DNS программ (порт DNS Shuntway мог смениться — защита переставится).
+        #[cfg(target_os = "linux")]
+        if let Err(e) = firewall::set_dns_port(self.s.dns_port) {
+            self.log.push(tf!("DNS redirection not set: {e}", "перенаправление DNS не поставилось: {e}"));
         }
         let mut want = firewall::guard_for(&self.s, self.core.running());
         // Только тестовый экземпляр (`--offscreen`): сравнение «с защитой / без» в живой проверке.
@@ -1528,7 +1549,7 @@ impl App {
     // ── Запуск и копия настроек
 
     pub fn set_autostart(&mut self, on: bool) -> Result<(), String> {
-        winsys::set_autostart(on)?;
+        sys::set_autostart(on)?;
         self.s.start.autostart = on;
         self.save()
     }
@@ -1568,6 +1589,11 @@ impl App {
     pub fn import(&mut self, path: &Path) -> Result<String, String> {
         let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| tf!("not Shuntway settings: {e}", "не настройки Shuntway: {e}"))?;
+        self.import_value(v)
+    }
+
+    /// Как `import`, но копия уже прочитана (из консоли).
+    pub fn import_value(&mut self, v: serde_json::Value) -> Result<String, String> {
         let mut next = Settings::from_json(v)?;
         let mut seen = std::collections::HashSet::new();
         if let Some(p) = next.ports.iter().find(|p| !seen.insert(p.port)) {
@@ -1678,6 +1704,21 @@ fn auto_off_message(done: &[String], skipped: &[String]) -> String {
 }
 
 /// Название подписки: от провайдера, иначе адрес сайта из ссылки.
+/// Linux: перехват (режимы с программами и сайтами, «Всё…») и защита от утечек у окна (не root) — только в своей
+/// группе процессов (её делает systemd пользователя при запуске окна): по ней защита отличает трафик Shuntway от
+/// остальных программ. Права root окно получает само (помощник, пароль). Тесты логики — без этого, как в Windows.
+#[cfg(all(target_os = "linux", not(test)))]
+fn linux_limits(s: &Settings) -> Result<(), String> {
+    if (s.needs_tun() || s.firewall) && !sys::is_root() && sys::own_cgroup().is_none() {
+        return Err(t!(
+            "Interception and leak protection need a systemd user session (start Shuntway from the applications menu)",
+            "Перехвату и защите от утечек нужен сеанс systemd пользователя (запустите Shuntway из меню программ)",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn sub_title(s: &Subscription) -> String {
     if !s.info.title.is_empty() {
         return s.info.title.clone();

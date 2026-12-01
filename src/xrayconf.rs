@@ -107,6 +107,8 @@ pub fn inbounds(s: &Settings, caps: Caps, busy: &[u16]) -> Vec<Value> {
         // программы со своим прокси или VPN работают; сайты узнаются по DNS (docs: tasks/intercept.md).
         v.push(json!({ "tag": TUN_TAG, "protocol": "tun", "port": 0, "settings": settings }));
     }
+    #[cfg(target_os = "linux")]
+    linux::tun_routes(&mut v);
     v
 }
 
@@ -253,7 +255,46 @@ pub fn outbounds(s: &Settings, busy: &[u16]) -> Vec<Value> {
     for p in s.proxies().filter(|p| used.contains(&p.id)) {
         v.push(proxy_outbound(&p.id, &p.kind));
     }
+    #[cfg(target_os = "linux")]
+    linux::mark_outbounds(&mut v);
     v
+}
+
+/// Linux: своё у конфига Xray.
+#[cfg(target_os = "linux")]
+mod linux {
+    use serde_json::{json, Value};
+
+    /// Маршруты перехвата — половинками (`0.0.0.0/1` + `128.0.0.0/1`), а не `0.0.0.0/0`: Xray ставит маршрут в TUN с
+    /// метрикой 1, и основной маршрут системы с метрикой 0 (на серверах так часто) выигрывал бы — перехвата не было
+    /// бы. Более узкий маршрут выигрывает всегда; соединения самого Xray привязаны к настоящему интерфейсу
+    /// (`autoOutboundsInterface`) и идут по его маршрутам.
+    pub fn tun_routes(inbounds: &mut [Value]) {
+        for i in inbounds.iter_mut().filter(|i| i["protocol"] == "tun") {
+            let Some(routes) = i["settings"]["autoSystemRoutingTable"].as_array() else { continue };
+            let halves: Vec<&str> = routes
+                .iter()
+                .filter_map(Value::as_str)
+                .flat_map(|r| match r {
+                    "0.0.0.0/0" => vec!["0.0.0.0/1", "128.0.0.0/1"],
+                    "::/0" => vec!["::/1", "8000::/1"],
+                    r => vec![r],
+                })
+                .collect();
+            i["settings"]["autoSystemRoutingTable"] = json!(halves);
+        }
+    }
+
+    /// Метка на соединениях Xray (SO_MARK): защита от утечек пускает их в интернет, перенаправление DNS — не трогает.
+    /// Только если Xray может её ставить (root или права `setcap`): иначе его соединения не открывались бы.
+    pub fn mark_outbounds(outbounds: &mut [Value]) {
+        if !crate::sys::xray_marks() {
+            return;
+        }
+        for o in outbounds.iter_mut().filter(|o| !matches!(o["protocol"].as_str(), Some("blackhole" | "dns"))) {
+            o["streamSettings"]["sockopt"]["mark"] = json!(crate::sys::XRAY_MARK);
+        }
+    }
 }
 
 /// Правило; если выход без UDP (HTTP-прокси или SOCKS5 с «Блокировать UDP»), перед ним то же для UDP → блок
@@ -520,6 +561,28 @@ pub mod tests {
         assert!(!inbounds(&s, Caps::default(), &[28100]).iter().any(|i| i["tag"] == launch_tag(28100)));
     }
 
+    /// Маршрут перехвата «на всё»: в Linux — половинками (`linux::tun_routes`).
+    #[cfg(windows)]
+    const ALL_V4: &str = "0.0.0.0/0";
+    #[cfg(target_os = "linux")]
+    const ALL_V4: &str = "0.0.0.0/1";
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_routes_and_mark() {
+        crate::sys::set_xray_marks(true);
+        let mut s = sample();
+        s.mode = Mode::AllVpn;
+        let tun = inbounds(&s, Caps { ipv6: true }, &[]).into_iter().find(|i| i["tag"] == TUN_TAG).unwrap();
+        assert_eq!(tun["settings"]["autoSystemRoutingTable"], json!(["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]));
+        let outs = outbounds(&s, &[]);
+        assert!(outs.len() > 3);
+        for o in &outs {
+            let marked = o["streamSettings"]["sockopt"]["mark"] == crate::sys::XRAY_MARK;
+            assert_eq!(marked, !matches!(o["protocol"].as_str(), Some("blackhole" | "dns")), "{o}");
+        }
+    }
+
     #[test]
     fn sites_only_capture_has_no_default_route() {
         let mut s = sample();
@@ -527,7 +590,7 @@ pub mod tests {
         // С программами — перехват всего (маршрут на всё).
         assert!(!s.routes_only());
         let tun = |s: &Settings| inbounds(s, Caps { ipv6: true }, &[]).into_iter().find(|i| i["tag"] == TUN_TAG).unwrap();
-        assert_eq!(tun(&s)["settings"]["autoSystemRoutingTable"][0], "0.0.0.0/0");
+        assert_eq!(tun(&s)["settings"]["autoSystemRoutingTable"][0], ALL_V4);
         // Только сайты — маршрутов на всё нет, DNS адаптера — Shuntway, правила сайтов есть.
         s.programs.clear();
         assert!(s.routes_only());
@@ -546,7 +609,7 @@ pub mod tests {
         // Постоянная защита пускает в сеть только перехват — тогда перехват всего, как раньше.
         s.firewall = true;
         assert!(!s.routes_only());
-        assert_eq!(tun(&s)["settings"]["autoSystemRoutingTable"][0], "0.0.0.0/0");
+        assert_eq!(tun(&s)["settings"]["autoSystemRoutingTable"][0], ALL_V4);
         s.firewall = false;
         // «Всё, кроме…» и пустой список сайтов — не этот случай.
         s.mode = Mode::AllExcept;

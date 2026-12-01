@@ -89,15 +89,68 @@ If permanent protection has cut off your internet, open the window (the tray ico
 turn off **Settings → General → Leak protection → Permanent protection**. If the window won't open at all, run
 `shuntway.exe --unblock`: it removes the filters the same way.
 
+### Linux (with a window)
+
+1. Download `shuntway-x86_64.AppImage` from the release, make it executable (`chmod +x`) and run it. It works on
+   Ubuntu 22.04+, Debian 12+, Mint 21+, Fedora, Manjaro and others; GNOME, KDE, Cinnamon, XFCE, MATE.
+2. Ports and everything else work without administrator rights. The first time you turn on a mode with interception
+   or leak protection, the system asks for the administrator password once: Shuntway installs its small system
+   helper (`/usr/local/libexec/shuntway-helper` and a polkit rule for it alone). After that it never asks again,
+   also after a reboot; after a Shuntway update it asks once more. The helper only does Shuntway's own things: its
+   leak protection, its DNS redirection, routes into its adapter, and installing the official Xray release (checked
+   by checksum) into a system folder for interception. `shuntway-x86_64.AppImage --remove-helper` removes it.
+3. Tray: KDE, Cinnamon, XFCE, MATE have it; in GNOME it needs the AppIndicator extension (Ubuntu has it). Without
+   a tray, closing the window minimizes it.
+
+Settings are in `~/.config/shuntway`, Xray in `~/.local/share/shuntway`. Interception, protection and DNS work as on
+the Linux server (below). `--unblock` removes permanent protection if the window does not open.
+
+## Command line
+
+`shuntway-cli.exe` (a separate download in the release, optional) controls a running Shuntway from a console or over
+SSH: `shuntway-cli status`, `on` / `off`, `mode`, `vpn`, `proxies`, `ports`, `port add|set|rm`, `check`, `subs`,
+`sub add|update`, `update` (Xray), `leak on|off`, `startup`, `log`, `export` / `import`. `shuntway-cli help` lists them;
+`--json` gives machine-readable output. It needs no administrator rights: Shuntway does the work, and it accepts
+commands only from your own account on this computer. Subscription links and keys are never printed.
+
+### Linux server (no window)
+
+`shuntway-cli-linux-x86_64` from the release is Shuntway for a Linux server: the same engine (subscriptions, Auto,
+Xray updates, all modes, leak protection) without a window, run by systemd as root. Interception needs `nft`
+(nftables) and `ip` (iproute2); permanent protection needs systemd.
+
+```
+sudo install -m 755 shuntway-cli-linux-x86_64 /usr/local/bin/shuntway-cli
+sudo cp shuntway.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now shuntway
+sudo shuntway-cli add 'vless://…#Server' --group VPN
+sudo shuntway-cli port add 8119 VPN/Server --listen 127.0.0.1
+sudo shuntway-cli status
+```
+
+Settings are in `/etc/shuntway`, Xray in `/var/lib/shuntway`, messages in `journalctl -u shuntway`. Commands are
+accepted from root only. A new server turns on at start (`shuntway-cli startup wait` to change that).
+
+How it works on Linux: interception is Xray's TUN adapter (`Shuntway`) with routes `0.0.0.0/1` + `128.0.0.0/1`, so it
+wins over any default route. Apps are matched by their executable path or name. Where Shuntway has to see DNS
+(site rules, "All via VPN"), an nftables rule sends the system's DNS queries to Shuntway; nothing in
+`/etc/resolv.conf` changes. Temporary protection and that rule live in an nftables table owned by Shuntway: when
+Shuntway exits or crashes, the table disappears by itself. Permanent protection is the `shuntway_leak` table plus the
+`shuntway-leak-protection` service that sets it at boot; `shuntway-cli leak off` removes both, and
+`shuntway-cli unblock` does it even if Shuntway is not running.
+
 ## Build
 
-You need Windows 10/11 and a recent stable [Rust](https://rustup.rs/) (MSVC toolchain).
+You need Windows 10/11 and a recent stable [Rust](https://rustup.rs/) (MSVC toolchain). On Linux,
+`cargo build --release` builds the window and `shuntway-cli` (needs `libfontconfig1-dev`), then
+`res/linux/build-appimage.sh <appimagetool>` makes the AppImage; the server alone builds without the window:
+`cargo build --release --no-default-features --bin shuntway-cli`.
 
 ```
 cargo build --release
 ```
 
-The result is `target\release\shuntway.exe`. Run the tests with `cargo test`.
+The result is `target\release\shuntway.exe` and `target\release\shuntway-cli.exe`. Run the tests with `cargo test`.
 
 Interface strings are written in English in `ui/app.slint` (`@tr(...)`) and in the Rust code (`t!` / `tf!`
 macros, `src/i18n.rs`). The Russian translation of the window is in `translations/ru/LC_MESSAGES/shuntway.po`

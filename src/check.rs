@@ -334,7 +334,10 @@ pub fn port_busy(listen: &str, port: u16) -> Option<String> {
     Some(port_owner(port).unwrap_or_else(|| t!("another app", "другой программой").into()))
 }
 
+#[cfg(target_os = "linux")]
+pub use crate::sys::port_owner;
 /// Имя процесса, слушающего TCP-порт (таблица соединений Windows).
+#[cfg(windows)]
 pub fn port_owner(port: u16) -> Option<String> {
     use windows::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER};
     let mut size = 0u32;
@@ -440,7 +443,11 @@ mod tests {
             })
             .expect("нет порта, свободного для TCP и UDP");
         let owner = port_busy("127.0.0.1", port).expect("порт занят");
+        #[cfg(windows)]
         assert!(owner.to_ascii_lowercase().ends_with(".exe"), "{owner}");
+        // В Linux — имя процесса (сам тест).
+        #[cfg(target_os = "linux")]
+        assert!(owner.starts_with("shuntway"), "{owner}");
         drop(l);
         assert!(port_busy("127.0.0.1", port).is_none());
     }

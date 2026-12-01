@@ -87,15 +87,67 @@
 и выключите **Настройки → Общие → Защита от утечек → Постоянная защита**. Если окно совсем
 не открывается, запустите `shuntway.exe --unblock`: он снимает фильтры так же.
 
+### Linux (с окном)
+
+1. Скачать `shuntway-x86_64.AppImage` из релиза, сделать исполняемым (`chmod +x`) и запустить. Работает в
+   Ubuntu 22.04+, Debian 12+, Mint 21+, Fedora, Manjaro и других; GNOME, KDE, Cinnamon, XFCE, MATE.
+2. Порты и всё остальное работают без прав администратора. Когда первый раз включаете режим с перехватом или защиту
+   от утечек, система один раз спрашивает пароль администратора: Shuntway ставит свой маленький системный помощник
+   (`/usr/local/libexec/shuntway-helper` и правило polkit только для него). Дальше пароль не спрашивается, и после
+   перезагрузки тоже; после обновления Shuntway — ещё раз. Помощник делает только своё: защиту Shuntway, её
+   перенаправление DNS, маршруты в её адаптер и установку официального выпуска Xray (со сверкой суммы) в системную
+   папку для перехвата. Убрать — `shuntway-x86_64.AppImage --remove-helper`.
+3. Трей: в KDE, Cinnamon, XFCE, MATE есть; в GNOME нужно расширение AppIndicator (в Ubuntu — есть). Без трея
+   закрытое окно сворачивается.
+
+Настройки — в `~/.config/shuntway`, Xray — в `~/.local/share/shuntway`. Перехват, защита и DNS — как у сервера Linux
+(ниже). `--unblock` снимает постоянную защиту, если окно не открывается.
+
+## Командная строка
+
+`shuntway-cli.exe` (отдельный файл в релизе, по желанию) управляет запущенной Shuntway из консоли или по SSH:
+`shuntway-cli status`, `on` / `off`, `mode`, `vpn`, `proxies`, `ports`, `port add|set|rm`, `check`, `subs`,
+`sub add|update`, `update` (Xray), `leak on|off`, `startup`, `log`, `export` / `import`. Список — `shuntway-cli help`;
+`--json` — ответ для скриптов. Права администратора не нужны: работу делает Shuntway, а команды она принимает
+только от вашей учётной записи на этом компьютере. Ссылки подписок и ключи не выводятся.
+
+### Сервер Linux (без окна)
+
+`shuntway-cli-linux-x86_64` из релиза — Shuntway для сервера Linux: тот же движок (подписки, «Авто», обновление
+Xray, все режимы, защита от утечек) без окна, запускается службой systemd от root. Перехвату нужны `nft` (nftables)
+и `ip` (iproute2), постоянной защите — systemd.
+
+```
+sudo install -m 755 shuntway-cli-linux-x86_64 /usr/local/bin/shuntway-cli
+sudo cp shuntway.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now shuntway
+sudo shuntway-cli add 'vless://…#Server' --group VPN
+sudo shuntway-cli port add 8119 VPN/Server --listen 127.0.0.1
+sudo shuntway-cli status
+```
+
+Настройки — в `/etc/shuntway`, Xray — в `/var/lib/shuntway`, сообщения — `journalctl -u shuntway`. Команды
+принимаются только от root. Новый сервер при запуске сразу включается (поменять — `shuntway-cli startup wait`).
+
+Как это устроено в Linux: перехват — адаптер TUN Xray (`Shuntway`) с маршрутами `0.0.0.0/1` + `128.0.0.0/1`, они
+выигрывают у любого основного маршрута. Программы узнаются по пути или имени файла. Где Shuntway нужно видеть DNS
+(правила сайтов, «Всё через VPN»), правило nftables отправляет DNS-запросы системы в Shuntway; `/etc/resolv.conf`
+не меняется. Временная защита и это правило живут в таблице nftables, которой владеет Shuntway: завершилась или
+упала Shuntway — таблица исчезает сама. Постоянная защита — таблица `shuntway_leak` и служба
+`shuntway-leak-protection`, которая ставит её при загрузке; `shuntway-cli leak off` снимает и то и другое,
+`shuntway-cli unblock` — даже если Shuntway не запущена.
+
 ## Сборка
 
-Нужны Windows 10/11 и свежий стабильный [Rust](https://rustup.rs/) (набор MSVC).
+Нужны Windows 10/11 и свежий стабильный [Rust](https://rustup.rs/) (набор MSVC). В Linux `cargo build --release`
+собирает окно и `shuntway-cli` (нужен `libfontconfig1-dev`), затем `res/linux/build-appimage.sh <appimagetool>`
+делает AppImage; один сервер собирается без окна: `cargo build --release --no-default-features --bin shuntway-cli`.
 
 ```
 cargo build --release
 ```
 
-Результат — `target\release\shuntway.exe`. Тесты — `cargo test`.
+Результат — `target\release\shuntway.exe` и `target\release\shuntway-cli.exe`. Тесты — `cargo test`.
 
 Строки интерфейса написаны по-английски: в `ui/app.slint` (`@tr(...)`) и в коде на Rust (макросы `t!` / `tf!`,
 `src/i18n.rs`). Русский перевод окна — `translations/ru/LC_MESSAGES/shuntway.po`, он зашивается в exe.

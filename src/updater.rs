@@ -1,4 +1,4 @@
-//! Xray — всегда последняя версия: GitHub releases → Xray-windows-64.zip + .dgst (SHA-256) →
+//! Xray — всегда последняя версия: GitHub releases → Xray-windows-64.zip (Linux — Xray-linux-64.zip) + .dgst (SHA-256) →
 //! папка core\<версия>\ → `run -test` с текущими настройками → переключение. Храним 2 последние для отката.
 
 use crate::paths;
@@ -7,7 +7,12 @@ use std::io::Read;
 use std::path::PathBuf;
 
 const API: &str = "https://api.github.com/repos/XTLS/Xray-core/releases/latest";
+#[cfg(windows)]
 const ASSET: &str = "Xray-windows-64.zip";
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const ASSET: &str = "Xray-linux-64.zip";
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const ASSET: &str = "Xray-linux-arm64-v8a.zip";
 const AGENT: &str = "Shuntway";
 const MAX_ZIP: u64 = 100 * 1024 * 1024;
 
@@ -23,14 +28,27 @@ fn agent() -> ureq::Agent {
 }
 
 pub fn latest() -> Result<Release, String> {
-    let v: serde_json::Value = agent().get(API).call().map_err(|e| format!("GitHub: {e}"))?.into_json().map_err(|e| format!("GitHub: {e}"))?;
+    release_at(API)
+}
+
+/// Выпуск Xray этой версии («26.11.9»).
+#[cfg(target_os = "linux")]
+pub fn release(version: &str) -> Result<Release, String> {
+    if !version.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        return Err(tf!("bad Xray version: {version}", "неверная версия Xray: {version}"));
+    }
+    release_at(&format!("https://api.github.com/repos/XTLS/Xray-core/releases/tags/v{version}"))
+}
+
+fn release_at(api: &str) -> Result<Release, String> {
+    let v: serde_json::Value = agent().get(api).call().map_err(|e| format!("GitHub: {e}"))?.into_json().map_err(|e| format!("GitHub: {e}"))?;
     let tag = v["tag_name"].as_str().ok_or(t!("GitHub: missing tag_name", "GitHub: нет tag_name"))?;
     let find = |name: &str| {
         v["assets"].as_array().into_iter().flatten().find(|a| a["name"] == name).and_then(|a| a["browser_download_url"].as_str()).map(str::to_string)
     };
     Ok(Release {
         version: tag.trim_start_matches('v').to_string(),
-        zip_url: find(ASSET).ok_or(t!("release has no Xray-windows-64.zip", "в выпуске нет Xray-windows-64.zip"))?,
+        zip_url: find(ASSET).ok_or_else(|| tf!("release has no {ASSET}", "в выпуске нет {ASSET}"))?,
         dgst_url: find(&format!("{ASSET}.dgst")).ok_or(t!("release has no .dgst", "в выпуске нет .dgst"))?,
     })
 }
@@ -55,11 +73,16 @@ pub fn dgst_sha256(text: &str) -> Option<String> {
 
 /// Скачивает, проверяет хеш, распаковывает в core\<версия>\. Возвращает путь к xray.exe.
 pub fn install(r: &Release) -> Result<PathBuf, String> {
+    install_to(r, &paths::core_dir())
+}
+
+/// Как `install`, в папку версий `core` (в Linux помощник ставит Xray для перехвата в системную).
+pub fn install_to(r: &Release, core: &std::path::Path) -> Result<PathBuf, String> {
     // Два нажатия «Проверить обновления» подряд не должны распаковывать в одну папку одновременно.
     static INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = paths::core_dir().join(&r.version);
-    let exe = dir.join("xray.exe");
+    let dir = core.join(&r.version);
+    let exe = dir.join(paths::XRAY_EXE);
     if exe.is_file() {
         return Ok(exe);
     }
@@ -72,7 +95,7 @@ pub fn install(r: &Release) -> Result<PathBuf, String> {
     if got != want {
         return Err(tf!("hash mismatch: expected {want}, got {got}", "хеш не совпал: ждали {want}, получили {got}"));
     }
-    let tmp = paths::core_dir().join(format!("{}.part", r.version));
+    let tmp = core.join(format!("{}.part", r.version));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).map_err(|e| tf!("archive: {e}", "архив: {e}"))?;
@@ -80,15 +103,17 @@ pub fn install(r: &Release) -> Result<PathBuf, String> {
         let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
         // Берём только нужное; гео-базы не используем.
         let Some(name) = f.enclosed_name().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())) else { continue };
-        if !(name.eq_ignore_ascii_case("xray.exe") || name.eq_ignore_ascii_case("wintun.dll") || name.starts_with("LICENSE")) {
+        if !(name.eq_ignore_ascii_case(paths::XRAY_EXE) || name.eq_ignore_ascii_case("wintun.dll") || name.starts_with("LICENSE")) {
             continue;
         }
         let mut out = std::fs::File::create(tmp.join(&name)).map_err(|e| e.to_string())?;
         std::io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
     }
-    if !tmp.join("xray.exe").is_file() {
-        return Err(t!("xray.exe not found in archive", "в архиве нет xray.exe").into());
+    if !tmp.join(paths::XRAY_EXE).is_file() {
+        return Err(tf!("{} not found in archive", "в архиве нет {}", paths::XRAY_EXE));
     }
+    #[cfg(target_os = "linux")]
+    crate::sys::make_executable(&tmp.join(paths::XRAY_EXE))?;
     std::fs::rename(&tmp, &dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(exe)
 }
@@ -99,7 +124,7 @@ pub fn installed() -> Vec<String> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.path().join("xray.exe").is_file())
+        .filter(|e| e.path().join(paths::XRAY_EXE).is_file())
         .map(|e| e.file_name().to_string_lossy().to_string())
         .filter(|n| !n.ends_with(".part"))
         .collect();

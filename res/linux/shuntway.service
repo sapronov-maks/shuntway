@@ -1,0 +1,29 @@
+# Shuntway на сервере Linux без окна: `shuntway-cli daemon` от root.
+# Установка: shuntway-cli → /usr/local/bin, этот файл → /etc/systemd/system/, затем
+#   systemctl daemon-reload && systemctl enable --now shuntway
+# Настройки — /etc/shuntway, Xray — /var/lib/shuntway, команды — `sudo shuntway-cli …`.
+[Unit]
+Description=Shuntway (Xray client, no window)
+Documentation=https://github.com/sapronov-maks/shuntway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/shuntway-cli daemon
+Restart=on-failure
+RestartSec=5
+# SIGTERM — Shuntway сама останавливает Xray; не вышла за 15 с — SIGKILL всем.
+KillMode=mixed
+TimeoutStopSec=15
+RuntimeDirectory=shuntway
+RuntimeDirectoryMode=0700
+StateDirectory=shuntway
+StateDirectoryMode=0700
+ConfigurationDirectory=shuntway
+ConfigurationDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

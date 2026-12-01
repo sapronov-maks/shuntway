@@ -155,7 +155,7 @@ pub fn run(name: &str) {
     };
     // Порт программы не работает — без Shuntway программа пошла бы напрямую: не запускаем молча.
     if !port_open(l.port) {
-        let running = std::fs::OpenOptions::new().read(true).write(true).open(crate::winsys::PIPE);
+        let running = std::fs::OpenOptions::new().read(true).write(true).open(crate::sys::PIPE);
         let (ask, secs) = match running {
             Ok(_) => (tf!("Shuntway is off — without it \"{}\" would go direct. Turn Shuntway on and start \"{}\"?", "Shuntway выключена — без неё «{}» пошла бы напрямую. Включить Shuntway и запустить «{}»?", p.name, p.name), 20),
             Err(_) => (tf!("Shuntway is not running — without it \"{}\" would go direct. Start Shuntway and \"{}\"?", "Shuntway не запущена — без неё «{}» пошла бы напрямую. Запустить Shuntway и «{}»?", p.name, p.name), 60),
@@ -163,7 +163,7 @@ pub fn run(name: &str) {
         if !message(&ask, true, false) {
             return;
         }
-        match std::fs::OpenOptions::new().read(true).write(true).open(crate::winsys::PIPE) {
+        match std::fs::OpenOptions::new().read(true).write(true).open(crate::sys::PIPE) {
             Ok(mut pipe) => {
                 use std::io::Write;
                 let _ = writeln!(pipe, "{}", serde_json::json!({ "cmd": "enable" }));

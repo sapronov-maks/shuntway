@@ -14,3 +14,7 @@ node_modules/
 config.local.*
 # личные документы — отдельный закрытый репозиторий, склонирован в docs/
 docs/
+
+# Сборка Linux (res/linux/build-appimage.sh)
+shuntway-*.AppImage
+shuntway-*.AppImage.sha256

@@ -16,9 +16,12 @@
 use std::net::IpAddr;
 
 /// Поставщик и подуровень фильтров — постоянные ключи: по ним всё находится и снимается.
+#[cfg(windows)]
 const PROVIDER: windows::core::GUID = windows::core::GUID::from_u128(0x6b1f6c1e_5a0d_4d3e_9c1b_78a2d4e0c901);
+#[cfg(windows)]
 const SUBLAYER: windows::core::GUID = windows::core::GUID::from_u128(0x6b1f6c1e_5a0d_4d3e_9c1b_78a2d4e0c902);
 /// Подуровень временной защиты (в динамическом сеансе: исчезает вместе с процессом).
+#[cfg(windows)]
 const SUBLAYER_TEMP: windows::core::GUID = windows::core::GUID::from_u128(0x6b1f6c1e_5a0d_4d3e_9c1b_78a2d4e0c903);
 
 /// Адреса адаптера перехвата Xray (`xrayconf::TUN_NET`: 198.18.0.1/30, и fc00::19:1/126). Сменился адрес там —
@@ -509,10 +512,33 @@ mod wfp {
     }
 }
 
+/// Linux: nftables (`firewall_linux.rs`) — те же функции.
+#[cfg(target_os = "linux")]
+#[path = "firewall_linux.rs"]
+mod wfp;
+
+/// Linux: порт DNS Shuntway — туда временная защита перенаправляет DNS программ (в Windows это делает адрес DNS у
+/// адаптера перехвата).
+#[cfg(target_os = "linux")]
+pub fn set_dns_port(port: u16) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    // Окно — через системного помощника (он проверит, что порт — Shuntway).
+    if !crate::sys::is_root() {
+        return crate::helper::dns_port(port);
+    }
+    wfp::set_dns_port(port)
+}
+
 /// Включить (или пересобрать под новые пути программ): разрешены `apps` (Xray, сам Shuntway).
 pub fn enable(apps: &[String]) -> Result<(), String> {
     if cfg!(test) {
         return Err(t!("WFP is not modified in tests", "в тестах WFP не трогаем").into());
+    }
+    #[cfg(target_os = "linux")]
+    if !crate::sys::is_root() {
+        return crate::helper::leak(true);
     }
     wfp::enable(apps)
 }
@@ -521,6 +547,11 @@ pub fn enable(apps: &[String]) -> Result<(), String> {
 pub fn disable() -> Result<(), String> {
     if cfg!(test) {
         return Err(t!("WFP is not modified in tests", "в тестах WFP не трогаем").into());
+    }
+    // Нет защиты — помощник не нужен.
+    #[cfg(target_os = "linux")]
+    if !crate::sys::is_root() {
+        return if wfp::is_on()? { crate::helper::leak(false) } else { Ok(()) };
     }
     wfp::disable()
 }
@@ -537,6 +568,11 @@ pub fn is_on() -> Result<bool, String> {
 pub fn set_temp(guard: Guard, apps: &[String], block_doh: bool) -> Result<(), String> {
     if cfg!(test) {
         return Err(t!("WFP is not modified in tests", "в тестах WFP не трогаем").into());
+    }
+    // Окно (Linux, не root) — через системного помощника; снять нечего, если он не запущен.
+    #[cfg(target_os = "linux")]
+    if !crate::sys::is_root() {
+        return crate::helper::temp(guard, block_doh);
     }
     match guard {
         Guard::Off => wfp::set_temp(&[]),
@@ -644,6 +680,7 @@ mod tests {
     /// администратора: `cargo test --lib wfp_dry_run -- --ignored`.
     #[test]
     #[ignore]
+    #[cfg(windows)]
     fn wfp_dry_run() {
         let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
         let before = wfp::is_on().unwrap();

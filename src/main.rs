@@ -1,5 +1,6 @@
-//! Shuntway: окно, трей, связь окна с логикой. Вся работа — в `app.rs`; тяжёлое (запуск Xray, проверки, сеть) —
-//! в фоновых потоках. В фоне таймеров нет: окно обновляется после действий, трей и падение Xray — по событиям.
+//! Shuntway: окно, трей, связь окна с логикой. Вся работа — в `app.rs`, а то, что идёт само (старт Xray,
+//! подписки, «Авто», суточная проверка обновлений, падение Xray), — в `engine.rs`; окно вызывает их в фоновых
+//! потоках и обновляется по их сообщениям (`Note`). Команды консоли (`shuntway-cli`) приходят по каналу — `control.rs`.
 //! Контракт окна — docs/UI-CONTRACT.md.
 
 #![windows_subsystem = "windows"]
@@ -7,15 +8,23 @@
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 use shuntway::app::{sub_title, App};
 use shuntway::model::*;
-use shuntway::{check, core, countries, import, paths, procs, selfupdate, subscription, t, tf, updater, winsys, xrayconf};
+use shuntway::engine::{self, app, Note};
+use shuntway::{check, core, countries, import, paths, procs, selfupdate, subscription, sys, t, tf, updater, xrayconf};
+#[cfg(windows)]
+use shuntway::winsys;
+
+// Linux: системное у окна (трей, диалоги, буфер обмена, окно, запуск) — `gui_linux.rs`; здесь — общее и Windows.
+#[cfg(target_os = "linux")]
+mod gui_linux;
+#[cfg(target_os = "linux")]
+use gui_linux::*;
 
 slint::include_modules!();
 
-static APP: OnceLock<Mutex<App>> = OnceLock::new();
 /// Тестовый режим (`--offscreen`): окно за пределами экрана, снимки по каналу — для проверки вида без помех.
 static OFFSCREEN: OnceLock<bool> = OnceLock::new();
 /// «Поддержать» (шапка, Настройки → Общие): страница на GitHub Pages, ветка `gh-pages`.
@@ -25,6 +34,7 @@ const GITHUB_URL: &str = "https://github.com/sapronov-maks/shuntway";
 
 /// Ссылка — в браузере по умолчанию. Через explorer.exe: браузер открывается от имени пользователя,
 /// а не от администратора, как сама программа.
+#[cfg(windows)]
 fn open_in_browser(url: &str) {
     if let Err(e) = std::process::Command::new("explorer.exe").arg(url).spawn() {
         show_message(tf!("Failed to open the browser: {e}", "Не открылся браузер: {e}"), true);
@@ -36,10 +46,6 @@ static EXE: OnceLock<std::path::PathBuf> = OnceLock::new();
 
 fn offscreen() -> bool {
     *OFFSCREEN.get().unwrap_or(&false)
-}
-
-fn app() -> MutexGuard<'static, App> {
-    APP.get().unwrap().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Что открыто в окне-диалоге (контекст для кнопки «ОК»).
@@ -92,9 +98,6 @@ struct Ui {
     /// Что показывать в общем списке «через»: порты, «Напрямую».
     targets_ports: bool,
     targets_direct: bool,
-    checking: HashSet<String>,
-    group_checking: HashSet<String>,
-    sub_updating: HashSet<String>,
     se_via_ports: Vec<u16>,
     picker: Picker,
     /// Отложенный режим (пока Shuntway включён): применяется кнопкой «Переключить».
@@ -103,21 +106,17 @@ struct Ui {
     /// Логика занята — повтор `refresh` уже назначен (второй не заводим).
     refresh_retry: bool,
     /// «Прежняя версия» Xray для окна: (текущая версия, на которой посчитано; прежняя). Папка версий читается
-    /// заново, только когда сменилась текущая или после обновления (`XRAY_DIRS_CHANGED`), а не при каждом обновлении окна.
+    /// заново, только когда сменилась текущая или после обновления (`engine::take_xray_dirs_changed`), а не при каждом обновлении окна.
     xray_previous: Option<(Option<String>, String)>,
 }
 
-/// Папка версий Xray могла измениться (скачана новая): «прежнюю версию» посчитать заново.
-static XRAY_DIRS_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 thread_local! {
     static WIN: RefCell<Option<AppWindow>> = const { RefCell::new(None) };
+    #[cfg(windows)]
     static TRAY: RefCell<Option<tray_icon::TrayIcon>> = const { RefCell::new(None) };
     static TRAY_KEY: RefCell<String> = const { RefCell::new(String::new()) };
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
     static PICK_TIMER: slint::Timer = slint::Timer::default();
-    static SUBS_TIMER: slint::Timer = slint::Timer::default();
-    static AUTO_TIMER: slint::Timer = slint::Timer::default();
 }
 
 fn with_win(f: impl FnOnce(&AppWindow)) {
@@ -232,14 +231,7 @@ where
 }
 
 fn after_target_selected(target: Option<&Target>) {
-    schedule_autos();
-    if let Some(Target::Proxy(id)) = target {
-        if let Some(gid) = id.strip_prefix(subscription::AUTO_PREFIX) {
-            if app().auto_needs_check(gid) {
-                check_group_ui(gid.to_string(), false, false);
-            }
-        }
-    }
+    engine::check_auto_if_new(target);
 }
 
 fn show_message(text: String, bad: bool) {
@@ -493,7 +485,7 @@ fn country(code: &str) -> String {
 }
 
 fn refresh() {
-    let Ok(a) = APP.get().unwrap().try_lock() else {
+    let Some(a) = engine::try_app() else {
         // Логика занята долгим действием — обновим, когда освободится. Один повтор на всех, кто просил обновить.
         let first = UI.with(|u| !std::mem::replace(&mut u.borrow_mut().refresh_retry, true));
         if first {
@@ -516,6 +508,7 @@ fn proxy_state(p: &Proxy) -> i32 {
     }
 }
 
+#[cfg(windows)]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = y - if m <= 2 { 1 } else { 0 };
     let era = y.div_euclid(400);
@@ -538,6 +531,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
 }
 
+#[cfg(windows)]
 fn local_offset_secs() -> i64 {
     use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
     let (loc, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
@@ -933,8 +927,7 @@ fn fill(w: &AppWindow, a: &App) {
     sync_rows(w.get_groups(), groups, |m| w.set_groups(m));
     sync_rows(w.get_sidebar_rows(), build_sidebar_rows(a), |m| w.set_sidebar_rows(m));
 
-    let checking = UI.with(|u| u.borrow().checking.clone());
-    let sub_updating = UI.with(|u| u.borrow().sub_updating.clone());
+    let engine::Busy { checking, subs: sub_updating, .. } = engine::busy();
     let cur_sub_id = w.get_current_sub_id().to_string();
     let cur_sub = if cur_sub_id.is_empty() { None } else { a.s.subs.iter().find(|s| s.id == cur_sub_id) };
     if let Some(sub) = cur_sub {
@@ -1196,12 +1189,12 @@ fn fill(w: &AppWindow, a: &App) {
     w.set_start_mode(a.s.start.mode.and_then(|m| Mode::ALL.iter().position(|x| *x == m)).map(|i| i as i32).unwrap_or(-1));
     w.set_xray_version(ss(a.s.core_version.clone().unwrap_or_else(|| "—".into())));
     w.set_app_version(ss(selfupdate::VERSION));
-    w.set_app_status(ss(match self_latest() {
+    w.set_app_status(ss(match engine::self_latest() {
         Some(r) if selfupdate::is_newer(&r) => tf!("{} available", "доступна {}", r.version),
         Some(_) => t!("latest", "последняя").to_string(),
         None => String::new(),
     }));
-    w.set_update_available(update_available(a));
+    w.set_update_available(engine::update_available(a));
     w.set_xray_status(ss(match (&a.latest, &a.s.core_version) {
         (Some(l), Some(c)) if updater::newer(l, c) => tf!("{l} available", "доступна {l}"),
         (Some(_), _) => t!("latest", "последняя").to_string(),
@@ -1209,7 +1202,7 @@ fn fill(w: &AppWindow, a: &App) {
     }));
     let previous = UI.with(|u| {
         let mut u = u.borrow_mut();
-        let dirs_changed = XRAY_DIRS_CHANGED.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let dirs_changed = engine::take_xray_dirs_changed();
         if dirs_changed || u.xray_previous.as_ref().map(|(cur, _)| cur) != Some(&a.s.core_version) {
             let prev = updater::installed().into_iter().find(|v| Some(v) != a.s.core_version.as_ref()).unwrap_or_default();
             u.xray_previous = Some((a.s.core_version.clone(), prev));
@@ -1252,9 +1245,10 @@ fn fill_log(w: &AppWindow, a: &App) {
 
 // ── Трей
 
+#[cfg(windows)]
 fn update_tray(a: &App) {
     let state = if !a.s.enabled { "off" } else if a.failure.is_some() || !a.busy.is_empty() { "bad" } else { "ok" };
-    let upd = update_available(a);
+    let upd = engine::update_available(a);
     let key = format!("{state}|{:?}|{}|{:?}|{}|{}|{upd}", a.s.mode, a.s.enabled, a.failure, a.s.firewall, shuntway::i18n::ru());
     let changed = TRAY_KEY.with(|k| {
         let mut k = k.borrow_mut();
@@ -1281,6 +1275,7 @@ fn update_tray(a: &App) {
     });
 }
 
+#[cfg(windows)]
 fn tray_icon_image(state: &str) -> tray_icon::Icon {
     let bytes: &[u8] = match state {
         "ok" => include_bytes!("../res/tray-ok.rgba"),
@@ -1290,6 +1285,7 @@ fn tray_icon_image(state: &str) -> tray_icon::Icon {
     tray_icon::Icon::from_rgba(bytes.to_vec(), 32, 32).expect("tray icon")
 }
 
+#[cfg(windows)]
 fn tray_menu(a: &App) -> tray_icon::menu::Menu {
     use tray_icon::menu::*;
     let m = Menu::new();
@@ -1308,6 +1304,7 @@ fn tray_menu(a: &App) -> tray_icon::menu::Menu {
     m
 }
 
+#[cfg(windows)]
 fn on_tray_event(ev: tray_icon::TrayIconEvent) {
     use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = ev {
@@ -1344,339 +1341,41 @@ fn on_menu_event(id: &str) {
 // ── Проверки
 
 /// Проверка всей группы: `light` — только подключение; полная — одним временным Xray на всю группу.
+/// Проверка группы в фоне; по кнопке (`manual`) — итог сообщением.
 fn check_group_ui(gid: String, light: bool, manual: bool) {
-    if UI.with(|u| !u.borrow_mut().group_checking.insert(gid.clone())) {
-        return;
-    }
-    let (items, exe, is_auto, v6) = {
-        let a = app();
-        let Some(g) = a.s.groups.iter().find(|g| g.id == gid) else {
-            UI.with(|u| {
-                u.borrow_mut().group_checking.remove(&gid);
-            });
-            return;
-        };
-        let items: Vec<(String, ProxyKind)> = g.proxies.iter().filter(|p| !p.gone).map(|p| (p.id.clone(), p.kind.clone())).collect();
-        // IPv6 у серверов — по кнопке и когда о ком-то ещё не известно; фоновые и лёгкие проверки его не трогают.
-        let unknown = g.proxies.iter().any(|p| !p.gone && p.check.as_ref().and_then(|c| c.ipv6).is_none());
-        let v6 = !light && (manual || unknown);
-        (items, a.exe(), g.auto, v6)
-    };
-    if items.is_empty() {
-        UI.with(|u| {
-            u.borrow_mut().group_checking.remove(&gid);
-        });
-        return;
-    }
-    let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
-    UI.with(|u| u.borrow_mut().checking.extend(ids.iter().cloned()));
-    refresh();
-    let done_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let done_clone = done_count.clone();
-    let ok_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let ok_clone = ok_count.clone();
     std::thread::spawn(move || {
-        core::check_group(exe.as_deref(), items, light, v6, move |id, c, e| {
-            done_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if c.ok {
-                ok_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            app().set_check(&id, c, e);
-            let _ = slint::invoke_from_event_loop(move || {
-                UI.with(|u| u.borrow_mut().checking.remove(&id));
-                refresh_soon();
-            });
-        });
-        let done_n = done_count.load(std::sync::atomic::Ordering::Relaxed);
-        let ok = ok_count.load(std::sync::atomic::Ordering::Relaxed);
-        let switched = if is_auto {
-            match app().auto_checked(&gid, now_secs()) {
-                Ok(m) => m,
-                Err(e) => {
-                    app().log.push(e);
-                    None
-                }
-            }
-        } else {
-            let _ = app().save();
-            None
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            UI.with(|u| {
-                let mut u = u.borrow_mut();
-                u.group_checking.remove(&gid);
-                for id in &ids {
-                    u.checking.remove(id);
-                }
-            });
-            if manual {
-                let mut msg = tf!("Checked {done_n}, responding: {ok}", "Проверено {done_n}, отвечают {ok}");
-                if let Some(s) = switched {
-                    msg.push_str(" · ");
-                    msg.push_str(&s);
-                }
-                show_message(msg, false);
-            }
-            refresh();
-            schedule_autos();
-        });
+        if let Some(msg) = engine::check_group(&gid, light, manual).filter(|_| manual) {
+            let _ = slint::invoke_from_event_loop(move || show_message(msg, false));
+        }
     });
 }
 
-fn schedule_autos() {
-    let now = now_secs();
-    let (next, due_items) = {
-        let Some(m) = APP.get() else { return };
-        let Ok(a) = m.try_lock() else {
-            AUTO_TIMER.with(|t| t.start(slint::TimerMode::SingleShot, Duration::from_secs(60), schedule_autos));
-            return;
-        };
-        let (due, next) = a.autos_due(now);
-        let due_items: Vec<(String, bool)> = due
-            .into_iter()
-            .map(|gid| {
-                let light = a.s.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.autosel.light);
-                (gid, light)
-            })
-            .collect();
-        (next, due_items)
-    };
-    for (gid, light) in due_items {
-        check_group_ui(gid, light, false);
-    }
-    if let Some(t) = next {
-        let wait = t.saturating_sub(now).clamp(60, 3600);
-        AUTO_TIMER.with(|timer| timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), schedule_autos));
-    } else {
-        AUTO_TIMER.with(|timer| timer.stop());
-    }
-}
-
-/// Проверка одного прокси: напрямую, а если у него есть порт и приложение включено — ещё и через порт.
-/// В «Всё через VPN» порт ведёт в выход VPN, а не в свой прокси: через порт не проверяем (иначе прокси
-/// запишется IP выхода VPN).
+/// Проверка одного прокси в фоне (`engine::check_proxy`); что не так — сообщением.
 fn check_one(id: String) {
-    if id.starts_with(subscription::AUTO_PREFIX) {
-        return;
-    }
-    let exe = app().exe();
-    let (kind, port, enabled, all_vpn) = {
-        let a = app();
-        let Some(p) = a.s.proxy(&id) else { return };
-        if p.gone {
-            return;
-        }
-        // Порт занят чужой программой — его ответ не про этот прокси.
-        let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(id.clone()) && !a.busy.contains_key(&x.port)).map(|x| x.port);
-        // Порт ведёт в свой прокси, если режим не «Всё через VPN» или этот прокси и есть выход VPN.
-        let all_vpn = a.s.mode == Mode::AllVpn && a.s.vpn.as_deref() != Some(id.as_str());
-        // «Ошибка» (Xray не работает) — порт не отвечает, проверять через него нечего.
-        (p.kind.clone(), port, a.s.enabled && a.failure.is_none(), all_vpn)
-    };
-    UI.with(|u| u.borrow_mut().checking.insert(id.clone()));
-    refresh();
     std::thread::spawn(move || {
-        // VLESS и HTTPS-прокси напрямую не проверить — только через порт.
-        let vless = matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Xray(_) | ProxyKind::Http(ProxyServer { tls: true, .. }));
-        // Проверка по кнопке — заодно IPv6 у сервера, параллельно (как у проверки группы).
-        let probe = kind.url().filter(|_| !vless).map(|u| std::thread::spawn(move || check::ipv6_via(&u)));
-        let (mut c, e) = check::proxy(&kind);
-        if let Some(h) = probe {
-            c.ipv6 = h.join().ok();
+        if let Some(msg) = engine::check_proxy(&id) {
+            let _ = slint::invoke_from_event_loop(move || show_message(msg, true));
         }
-        let direct_ok = c.ok;
-        if !vless {
-            app().set_check(&id, c, e.clone());
-        }
-        let mut msg = None;
-        // VLESS / HTTPS без рабочего порта (нет порта, выключено, «Всё через VPN») — временным Xray.
-        let temp = vless && !(port.is_some() && enabled && !all_vpn);
-        match (port, enabled) {
-            _ if temp => match &exe {
-                Some(x) => {
-                    let (pc, pe) = core::check_via_temp_xray(x, &kind);
-                    let ok = pc.ok;
-                    app().set_check(&id, pc, pe.clone());
-                    if !ok {
-                        msg = pe;
-                    }
-                }
-                None => msg = Some(tf!("{} is checked via Xray, and it is not downloaded yet", "{} проверяется через Xray, а он ещё не скачан", kind.type_name())),
-            },
-            (Some(_), true) if all_vpn => {}
-            (Some(port), true) if direct_ok || vless => {
-                let probe = vless.then(|| std::thread::spawn(move || check::ipv6_via(&format!("http://127.0.0.1:{port}"))));
-                let (mut pc, pe) = check::via_port(port);
-                if let Some(h) = probe {
-                    pc.ipv6 = h.join().ok();
-                }
-                if vless {
-                    let ok = pc.ok;
-                    app().set_check(&id, pc, pe.clone());
-                    if !ok {
-                        msg = Some(tf!("Port {port}: {}", "Порт {port}: {}", pe.unwrap_or_default()));
-                    }
-                } else if !pc.ok {
-                    msg = Some(tf!("Proxy responds, but port {port} does not: {}", "Прокси отвечает, а порт {port} — нет: {}", pe.unwrap_or_default()));
-                }
-            }
-            _ => {}
-        }
-        if msg.is_none() && !direct_ok && !vless {
-            msg = e;
-        }
-        let _ = app().save();
-        let _ = slint::invoke_from_event_loop(move || {
-            UI.with(|u| u.borrow_mut().checking.remove(&id));
-            if let Some(m) = msg {
-                show_message(m, true);
-            }
-            refresh();
-        });
     });
 }
 
-// ── Xray: обновление и откат (только по кнопке)
+// ── Обновления: Xray и сама Shuntway (`engine::check_updates`), только по кнопке.
 
-// ── Обновления: Xray и сама Shuntway. Кнопка «Проверить обновления» ставит всё новое; раз в сутки — только
-// проверка и подсказка (точка у «Настроек», строка в подсказке трея), без установки.
-
-/// Последний выпуск Shuntway с прошлой проверки.
-static SELF_LATEST: Mutex<Option<selfupdate::Release>> = Mutex::new(None);
-/// Идёт проверка или установка: второе нажатие не запускает вторую, суточная — откладывается.
-static UPDATING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-const DAY: u64 = 24 * 60 * 60;
-
-thread_local! {
-    static UPDATE_TIMER: slint::Timer = slint::Timer::default();
-}
-
-fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
-fn self_latest() -> Option<selfupdate::Release> {
-    SELF_LATEST.lock().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
-/// По последней проверке есть что ставить.
-fn update_available(a: &App) -> bool {
-    let xray = matches!((&a.latest, &a.s.core_version), (Some(l), Some(c)) if updater::newer(l, c));
-    xray || self_latest().map(|r| selfupdate::is_newer(&r)).unwrap_or(false)
-}
-
-/// Узнать последние выпуски Xray и Shuntway (в фоне), запомнить. Ошибки — в журнал и списком.
-fn fetch_latest() -> (Option<updater::Release>, Vec<String>) {
-    let mut errors = Vec::new();
-    let xray = match updater::latest() {
-        Ok(r) => {
-            app().latest = Some(r.version.clone());
-            Some(r)
-        }
-        Err(e) => {
-            errors.push(tf!("Xray: {e}", "Xray: {e}"));
-            None
-        }
-    };
-    match selfupdate::latest() {
-        Ok(r) => *SELF_LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(r),
-        Err(e) => errors.push(tf!("Shuntway: {e}", "Shuntway: {e}")),
-    }
-    let mut a = app();
-    for e in &errors {
-        a.log.push(tf!("update check: {e}", "проверка обновлений: {e}"));
-    }
-    let _ = a.mark_update_check(now_secs());
-    (xray, errors)
-}
-
-/// «Проверить обновления»: ставит всё новое — сначала Xray (проверка на текущих настройках, откат при неудаче),
-/// потом Shuntway (замена exe и перезапуск).
+/// «Проверить обновления»: ставит всё новое; Shuntway обновилась — перезапуск.
 fn check_updates() {
-    if UPDATING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if engine::updating() {
         return;
     }
     show_message(t!("Checking for updates…", "Проверяю обновления…").into(), false);
     std::thread::spawn(|| {
-        let (xray, mut notes) = fetch_latest();
-        let mut bad = !notes.is_empty();
-        if let Some(rel) = xray {
-            let current = app().s.core_version.clone();
-            if current.as_deref().map(|c| updater::newer(&rel.version, c)).unwrap_or(true) {
-                let r = install_version(&rel);
-                // Новая версия могла остаться в папке и при неудаче (не приняла настройки) — пересчитать «прежнюю».
-                XRAY_DIRS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
-                match r {
-                    Ok(m) => notes.insert(0, m),
-                    Err(e) => {
-                        bad = true;
-                        notes.insert(0, e);
-                    }
-                }
-            } else {
-                notes.insert(0, tf!("Xray {} is up to date", "Xray {} — последняя", rel.version));
-            }
-        }
-        let mut restart = false;
-        if let (Some(rel), Some(exe)) = (self_latest(), EXE.get()) {
-            if selfupdate::is_newer(&rel) {
-                match selfupdate::install(&rel, exe) {
-                    Ok(()) => {
-                        app().log.push(tf!("Shuntway updated to {} — restarting", "Shuntway обновлена до {} — перезапуск", rel.version));
-                        restart = true;
-                    }
-                    Err(e) => {
-                        bad = true;
-                        app().log.push(tf!("Shuntway update: {e}", "обновление Shuntway: {e}"));
-                        notes.push(tf!("Shuntway {} was not installed: {e}", "Shuntway {} не установилась: {e}", rel.version));
-                    }
-                }
-            } else {
-                notes.push(tf!("Shuntway {} is up to date", "Shuntway {} — последняя", selfupdate::VERSION));
-            }
-        }
-        UPDATING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let Some(u) = engine::check_updates(EXE.get().map(|p| p.as_path())) else { return };
         let _ = slint::invoke_from_event_loop(move || {
-            if restart {
+            if u.restart {
                 restart_app();
                 return;
             }
-            show_message(notes.join(" · "), bad);
-            TRAY_KEY.with(|k| k.borrow_mut().clear());
+            show_message(u.text, u.bad);
             refresh();
-        });
-    });
-}
-
-/// Суточная проверка — по таймеру на время до следующей (одно пробуждение в сутки), первая — через минуту
-/// после запуска, если прошло больше суток.
-fn schedule_update_check() {
-    // Без ожидания блокировки: при запуске логику может держать старт Xray — окно не ждёт, проверка через минуту.
-    let last = APP.get().and_then(|m| m.try_lock().ok().map(|a| a.s.last_update_check)).unwrap_or(0);
-    let wait = (last + DAY).saturating_sub(now_secs()).max(60);
-    UPDATE_TIMER.with(|t| t.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), background_update_check));
-}
-
-fn background_update_check() {
-    if UPDATING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        schedule_update_check();
-        return;
-    }
-    std::thread::spawn(|| {
-        let (_, errors) = fetch_latest();
-        UPDATING.store(false, std::sync::atomic::Ordering::SeqCst);
-        if !errors.is_empty() {
-            // Нет сети или GitHub не ответил — повтор через час, а не через сутки.
-            let _ = app().mark_update_check(now_secs().saturating_sub(DAY - 3600));
-        }
-        let _ = slint::invoke_from_event_loop(|| {
-            let found = update_available(&app());
-            if found {
-                show_message(t!("Updates available — Settings → General → \"Check for updates\"", "Есть обновления — Настройки → Общие → «Проверить обновления»").into(), false);
-            }
-            TRAY_KEY.with(|k| k.borrow_mut().clear());
-            refresh();
-            schedule_update_check();
         });
     });
 }
@@ -1700,67 +1399,7 @@ fn restart_app() {
     }
 }
 
-/// Первый запуск: своего Xray ещё нет — скачать последний (как «Проверить обновления», но без запуска Xray).
-fn first_run_xray() {
-    if app().exe().is_some() || !updater::installed().is_empty() {
-        return;
-    }
-    let _ = slint::invoke_from_event_loop(|| show_message(t!("Downloading Xray…", "Скачиваю Xray…").into(), false));
-    let r = updater::latest().and_then(|rel| updater::install(&rel).map(|_| rel.version));
-    let msg = match r {
-        Ok(v) => {
-            let mut a = app();
-            a.latest = Some(v.clone());
-            a.s.core_version = Some(v.clone());
-            let _ = a.save();
-            a.log.push(tf!("Xray {v} downloaded", "Xray {v} скачан"));
-            Ok(tf!("Xray {v} downloaded", "Xray {v} скачан"))
-        }
-        Err(e) => {
-            app().log.push(tf!("Xray download: {e}", "скачивание Xray: {e}"));
-            Err(tf!(
-                "Xray was not downloaded ({e}) — Settings → General → \"Check for updates\"",
-                "Xray не скачался ({e}) — Настройки → Общие → «Проверить обновления»"
-            ))
-        }
-    };
-    XRAY_DIRS_CHANGED.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = slint::invoke_from_event_loop(move || {
-        match msg {
-            Ok(m) => show_message(m, false),
-            Err(e) => show_message(e, true),
-        }
-        refresh();
-    });
-}
-
-/// Скачать, проверить на текущих настройках, переключиться. Не прошло — остаёмся на прежней.
-fn install_version(rel: &updater::Release) -> Result<String, String> {
-    let exe = updater::install(rel)?;
-    let mut a = app();
-    let cfg = paths::run_dir().join("update-test.json");
-    let busy: Vec<u16> = a.busy.keys().copied().collect();
-    core::write_json(&cfg, &xrayconf::full_config(&a.s, a.caps, &busy))?;
-    let tested = core::test_config(&exe, &cfg);
-    let _ = std::fs::remove_file(&cfg);
-    if let Err(e) = tested {
-        a.log.push(tf!("Xray {} rejected settings — keeping previous: {e}", "Xray {} не принял настройки — остаёмся на прежней: {e}", rel.version));
-        return Err(tf!("Xray {} rejected settings, previous version kept", "Xray {} не принял настройки, оставлена прежняя версия", rel.version));
-    }
-    let prev = a.s.core_version.replace(rel.version.clone());
-    if let Err(e) = a.start() {
-        a.s.core_version = prev;
-        let _ = a.start();
-        return Err(tf!("Xray {} failed to start ({e}) — reverted to previous", "Xray {} не запустился ({e}) — вернулась прежняя", rel.version));
-    }
-    a.save()?;
-    updater::prune(&rel.version);
-    a.log.push(tf!("Xray updated to {}", "Xray обновлён до {}", rel.version));
-    Ok(tf!("Xray updated to {}", "Xray обновлён до {}", rel.version))
-}
-
-// ── Файлы и буфер обмена
-
+#[cfg(windows)]
 fn file_dialog(save: bool, filter: &str, title: &str, default_name: &str) -> Option<String> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::UI::Controls::Dialogs::*;
@@ -1791,13 +1430,19 @@ fn file_dialog(save: bool, filter: &str, title: &str, default_name: &str) -> Opt
     None
 }
 
+#[cfg(windows)]
 fn browse_exe() -> Option<String> {
     let filter = format!("{}\0*.exe\0\0", t!("Apps (*.exe)", "Программы (*.exe)"));
     file_dialog(false, &filter, t!("Select app", "Выберите программу"), "")
 }
 
+#[cfg(windows)]
+fn set_clipboard(text: &str) -> Result<(), String> {
+    winsys::set_clipboard(text)
+}
+
 fn copy(text: String) {
-    match winsys::set_clipboard(&text) {
+    match set_clipboard(&text) {
         Ok(()) => show_message(tf!("Copied: {}", "Скопировано: {}", mask_password(&text)), false),
         Err(e) => show_message(e, true),
     }
@@ -1854,6 +1499,7 @@ fn picker_fill(w: &AppWindow) {
     });
 }
 
+#[cfg(windows)]
 fn root_from(p: &Picker) -> String {
     if p.root_len == 0 {
         return String::new();
@@ -1895,8 +1541,11 @@ fn picker_select(i: usize) {
         p.selected = Some(i);
         p.name = g.name.clone();
         picker_from_exe(p, &g.main_exe, &g.root);
-        let chromium = shuntway::launch::looks_chromium(std::path::Path::new(&g.main_exe));
-        let _ = slint::invoke_from_event_loop(move || with_win(|w| w.set_prog_chromium(chromium as i32)));
+        #[cfg(windows)]
+        {
+            let chromium = shuntway::launch::looks_chromium(std::path::Path::new(&g.main_exe));
+            let _ = slint::invoke_from_event_loop(move || with_win(|w| w.set_prog_chromium(chromium as i32)));
+        }
         for f in g.files.iter().filter(|f| f.outside_root) {
             let hint = if f.shared { t!("will also match other apps", "поймает и другие программы") } else { t!("launched by app", "запущен программой") };
             p.caught.push((f.exe.clone(), hint.into(), f.shared, !f.shared));
@@ -1971,6 +1620,7 @@ fn picker_program() -> Option<Program> {
 
 /// «Указать окно»: ждём клика по окну другой программы — без ограничения по времени, Esc — отмена.
 /// Пока ждём, раз в 50 мс смотрим кнопку мыши (только в это время; потом таймер останавливается).
+#[cfg(windows)]
 fn start_pick_window() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
     let down = |vk: u16| unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 };
@@ -2001,6 +1651,7 @@ fn start_pick_window() {
     });
 }
 
+#[cfg(windows)]
 fn pick_window_pid(pid: u32) {
     let snap = procs::snapshot();
     let exe = snap.iter().find(|p| p.pid == pid).map(|p| p.exe.clone()).unwrap_or_default();
@@ -2247,86 +1898,16 @@ fn idx_from_client(c: subscription::Client) -> i32 {
     }
 }
 
+/// Обновить подписку в фоне; по кнопке (`manual`) — итог сообщением.
 fn update_subscription(id: String, manual: bool) {
-    let busy = UI.with(|u| !u.borrow_mut().sub_updating.insert(id.clone()));
-    if busy {
-        return;
-    }
-    let Some(sub) = app().subscription(&id) else {
-        UI.with(|u| {
-            u.borrow_mut().sub_updating.remove(&id);
-        });
-        return;
-    };
-    refresh();
     std::thread::spawn(move || {
-        let fetched = subscription::fetch(&sub);
-        let (res, auto_gids) = {
-            let mut a = app();
-            let res = a.apply_fetched(&id, fetched, now_secs());
-            let auto_gids: Vec<(String, bool)> = if res.is_ok() {
-                a.sub_autos_in_use(&id)
-                    .into_iter()
-                    .map(|gid| {
-                        let light = a.s.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.autosel.light);
-                        (gid, light)
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if !manual {
-                match &res {
-                    Ok(m) if !m.is_empty() => a.log.push(m.clone()),
-                    Err(e) => a.log.push(e.clone()),
-                    _ => {}
-                }
-            }
-            (res, auto_gids)
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            UI.with(|u| {
-                u.borrow_mut().sub_updating.remove(&id);
+        if let Some(r) = engine::update_subscription(&id, manual).filter(|_| manual) {
+            let _ = slint::invoke_from_event_loop(move || match r {
+                Ok(msg) => show_message(msg, false),
+                Err(e) => show_message(e, true),
             });
-            if manual {
-                match res {
-                    Ok(msg) => show_message(msg, false),
-                    Err(e) => show_message(e, true),
-                }
-            }
-            refresh();
-            schedule_subs();
-            for (gid, light) in auto_gids {
-                check_group_ui(gid, light, false);
-            }
-        });
+        }
     });
-}
-
-fn schedule_subs() {
-    let now = now_secs();
-    let (has_subs, due, next) = {
-        let Some(m) = APP.get() else { return };
-        let Ok(a) = m.try_lock() else {
-            SUBS_TIMER.with(|t| t.start(slint::TimerMode::SingleShot, Duration::from_secs(60), schedule_subs));
-            return;
-        };
-        let (due, next) = a.subs_due(now);
-        (!a.s.subs.is_empty(), due, next)
-    };
-    if !has_subs {
-        SUBS_TIMER.with(|t| t.stop());
-        return;
-    }
-    for id in due {
-        update_subscription(id, false);
-    }
-    if let Some(t) = next {
-        let wait = t.saturating_sub(now).clamp(60, 6 * 3600);
-        SUBS_TIMER.with(|timer| timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), schedule_subs));
-    } else {
-        SUBS_TIMER.with(|timer| timer.stop());
-    }
 }
 
 fn open_sub_delete_confirm(sub_id: &str) {
@@ -2550,6 +2131,7 @@ fn apply_ui_language(lang: Language) {
 /// т. д.): Slint узнаёт Ctrl+V и прочие сочетания только по латинской букве. Спрашиваем Windows (`VkKeyScanW` —
 /// виртуальная клавиша символа в раскладке потока окна), поэтому подходит любая раскладка без таблиц. Латиница
 /// (английская, испанская, …) и не буквы — None: их Slint понимает сам.
+#[cfg(windows)]
 fn latin_key(text: &str) -> Option<char> {
     let mut chars = text.chars();
     let c = chars.next()?;
@@ -2684,7 +2266,7 @@ fn build_window() -> AppWindow {
     w.on_sub_delete_id(|id| open_sub_delete_confirm(id.as_str()));
     w.on_sub_auto_all(|sub_id, on| {
         let sub_id = sub_id.to_string();
-        run_bg_after(move |a| a.set_sub_auto(&sub_id, on), false, schedule_autos);
+        run_bg_after(move |a| a.set_sub_auto(&sub_id, on), false, engine::wake);
     });
     w.on_sp_open_support(|| {
         let url = win_get(|w| w.get_sp_support_url().trim().to_string());
@@ -2697,7 +2279,7 @@ fn build_window() -> AppWindow {
         if sub_id.is_empty() {
             return;
         }
-        run_bg_after(move |a| a.set_sub_auto(&sub_id, on), false, schedule_autos);
+        run_bg_after(move |a| a.set_sub_auto(&sub_id, on), false, engine::wake);
     });
     w.on_sp_toggle_auto(|gid, on| {
         let gid = gid.to_string();
@@ -2714,7 +2296,7 @@ fn build_window() -> AppWindow {
                     Err(e) => show_message(e, true),
                 }
                 refresh();
-                schedule_autos();
+                engine::wake();
             });
         });
     });
@@ -2732,7 +2314,7 @@ fn build_window() -> AppWindow {
         };
         if was_on {
             if let Some(gid) = gid {
-                run_bg_after(move |a| a.remove_group(&gid), false, schedule_autos);
+                run_bg_after(move |a| a.remove_group(&gid), false, engine::wake);
                 return;
             }
             let res = {
@@ -2840,7 +2422,7 @@ fn build_window() -> AppWindow {
                         show_message(msg, false);
                     }
                     refresh();
-                    schedule_autos();
+                    engine::wake();
                     if needs_check {
                         check_group_ui(gid, false, false);
                     }
@@ -2994,7 +2576,7 @@ fn build_window() -> AppWindow {
         std::thread::spawn(move || {
             let res = subscription::fetch(&sub).and_then(|fetched| {
                 let mut a = app();
-                let msg = a.add_subscription(sub, &fetched, now_secs())?;
+                let msg = a.add_subscription(sub, &fetched, engine::now_secs())?;
                 let sid = a.s.subs.iter().find(|x| x.url.trim() == url).map(|x| x.id.clone());
                 let gid = sid.as_deref().and_then(|id| a.s.groups.iter().find(|g| g.sub == id).map(|g| g.id.clone()));
                 Ok((msg, sid, gid))
@@ -3016,7 +2598,7 @@ fn build_window() -> AppWindow {
                         });
                         show_message(msg, false);
                         refresh();
-                        schedule_subs();
+                        engine::wake();
                     }
                     Err(e) => with_win(|w| w.set_sub_error(ss(e))),
                 }
@@ -3072,7 +2654,7 @@ fn build_window() -> AppWindow {
     w.on_proxy_remove_port(|id| {
         let target = Target::Proxy(id.to_string());
         let Some(n) = app().s.ports.iter().find(|p| p.target == target).map(|p| p.port) else { return };
-        run_bg_after(move |a| a.remove_port(n), false, schedule_autos);
+        run_bg_after(move |a| a.remove_port(n), false, engine::wake);
     });
     w.on_proxy_rename(|id| {
         if id.starts_with(subscription::AUTO_PREFIX) {
@@ -3267,7 +2849,7 @@ fn build_window() -> AppWindow {
         };
         close_dialog();
         refresh();
-        schedule_subs();
+        engine::wake();
         if refetch {
             update_subscription(sub_id, true);
         }
@@ -3299,7 +2881,7 @@ fn build_window() -> AppWindow {
                 w.set_current_group_id(ss(""));
                 w.set_current_sub_id(ss(""));
             });
-            run_bg_after(move |a| a.remove_group(&id), true, schedule_autos);
+            run_bg_after(move |a| a.remove_group(&id), true, engine::wake);
         }
         Ctx::DeleteSub(id) => {
             with_win(|w| {
@@ -3317,15 +2899,15 @@ fn build_window() -> AppWindow {
                         Err(e) => show_message(e, true),
                     }
                     refresh();
-                    schedule_subs();
-                    schedule_autos();
+                    engine::wake();
+                    engine::wake();
                 });
             });
         }
-        Ctx::DeleteProxy(id) => run_bg_after(move |a| a.remove_proxies(&[id]), true, schedule_autos),
+        Ctx::DeleteProxy(id) => run_bg_after(move |a| a.remove_proxies(&[id]), true, engine::wake),
         Ctx::Import(path) => run_bg_after(move |a| a.import(&path), true, || {
-            schedule_subs();
-            schedule_autos();
+            engine::wake();
+            engine::wake();
         }),
         Ctx::FirewallOn => act_dialog(|a| a.set_firewall(true)),
         _ => close_dialog(),
@@ -3412,7 +2994,7 @@ fn build_window() -> AppWindow {
                     Ok(Some(addr)) => {
                         close_dialog();
                         let host = addr.replacen("0.0.0.0", "127.0.0.1", 1);
-                        match winsys::set_clipboard(&host) {
+                        match set_clipboard(&host) {
                             Ok(()) => show_message(tf!("Port created, {host} copied", "Порт создан, {host} скопирован"), false),
                             Err(e) => show_message(tf!("Port created ({host}), failed to copy: {e}", "Порт создан ({host}), но не скопирован: {e}"), true),
                         }
@@ -3447,10 +3029,13 @@ fn build_window() -> AppWindow {
             }
         });
         if let Some(d) = dir.filter(|d| !d.is_empty()) {
+            #[cfg(windows)]
             let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
+            #[cfg(target_os = "linux")]
+            open_external(&d);
         }
     });
-    w.on_program_delete(|i| run_bg_after(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into()), false, schedule_autos));
+    w.on_program_delete(|i| run_bg_after(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into()), false, engine::wake));
     w.on_proc_search_edited(|t| {
         UI.with(|u| u.borrow_mut().picker.search = t.to_string());
         with_win(picker_fill);
@@ -3522,6 +3107,7 @@ fn build_window() -> AppWindow {
             with_win(picker_fill);
         }
     });
+    #[cfg(windows)]
     w.on_pick_window(start_pick_window);
     w.on_program_shortcut(|i| run_bg_after(move |a| a.recreate_shortcut(i as usize), false, || {}));
     w.on_target_changed(|key| {
@@ -3549,6 +3135,7 @@ fn build_window() -> AppWindow {
             show_message(t!("Select an app", "Выберите программу").into(), true);
             return;
         };
+        #[cfg(windows)]
         if let Some(l) = &p.launch {
             if let Err(e) = shuntway::launch::check_exe(&l.exe) {
                 show_message(e, true);
@@ -3598,7 +3185,7 @@ fn build_window() -> AppWindow {
         let key = app().s.sites.get(i as usize).map(|x| target_key(&x.target)).unwrap_or_default();
         open_pick(t!("Via", "Через"), "", true, true, key, Ctx::PickSite(i as usize));
     });
-    w.on_site_delete(|i| run_bg_after(move |a| a.remove_site(i as usize).map(|_| t!("Site deleted", "Сайт удалён").into()), false, schedule_autos));
+    w.on_site_delete(|i| run_bg_after(move |a| a.remove_site(i as usize).map(|_| t!("Site deleted", "Сайт удалён").into()), false, engine::wake));
     w.on_site_ok(|| {
         let Ctx::Site { edit } = ctx() else { return };
         let (d, e, key) = win_get(|w| (w.get_site_domain().to_string(), w.get_site_extra().to_string(), w.get_target_key().to_string()));
@@ -3662,7 +3249,7 @@ fn build_window() -> AppWindow {
     });
     w.on_port_delete(|i| {
         let Some(n) = app().s.ports.get(i as usize).map(|p| p.port) else { return };
-        run_bg_after(move |a| a.remove_port(n), false, schedule_autos);
+        run_bg_after(move |a| a.remove_port(n), false, engine::wake);
     });
 
     // Общие
@@ -3775,6 +3362,12 @@ fn build_window() -> AppWindow {
     });
 
     w.window().on_close_requested(|| {
+        // Linux: у рабочего стола нет трея (GNOME без расширения) — окно некуда спрятать, оно сворачивается.
+        #[cfg(target_os = "linux")]
+        if !tray_available() {
+            with_win(|w| w.window().set_minimized(true));
+            return slint::CloseRequestResponse::KeepWindowShown;
+        }
         // Закрытое окно уничтожается — в трее остаются только иконка и Xray; «Указать окно» больше не ждёт.
         PICK_TIMER.with(|t| t.stop());
         slint::Timer::single_shot(Duration::from_millis(50), || {
@@ -3793,12 +3386,20 @@ fn sync_autostart() {
             // Под блокировкой: переключатели не вклинятся между запросом и записью.
             let mut a = app();
             a.sync_firewall();
-            if let Some(on) = winsys::autostart_on() {
+            if let Some(on) = sys::autostart_on() {
                 if a.s.start.autostart != on {
                     a.s.start.autostart = on;
                     let _ = a.save();
-                    let st = if on { t!("task exists", "есть задача") } else { t!("no task", "задачи нет") };
-                    a.log.push(tf!("autostart: in Task Scheduler {st}", "автозапуск: в Планировщике {st}"));
+                    #[cfg(windows)]
+                    {
+                        let st = if on { t!("task exists", "есть задача") } else { t!("no task", "задачи нет") };
+                        a.log.push(tf!("autostart: in Task Scheduler {st}", "автозапуск: в Планировщике {st}"));
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let st = if on { t!("on", "включён") } else { t!("off", "выключен") };
+                        a.log.push(tf!("autostart: in the system it is {st}", "автозапуск: в системе он {st}"));
+                    }
                 }
             }
         }
@@ -3834,6 +3435,7 @@ fn show_window() {
 }
 
 /// Окно — поверх остальных (клик по значку в трее даёт приложению право вывести окно вперёд).
+#[cfg(windows)]
 fn bring_to_front() {
     use windows::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW, IsIconic};
     unsafe {
@@ -3850,6 +3452,7 @@ fn bring_to_front() {
 
 /// Главное окно приложения: окно верхнего уровня этого процесса с заголовком «Shuntway» (по одному заголовку
 /// нашлась бы и чужая папка или вкладка с таким именем).
+#[cfg(windows)]
 fn own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, GetWindowThreadProcessId};
@@ -3875,6 +3478,7 @@ fn own_hwnd() -> Option<windows::Win32::Foundation::HWND> {
 }
 
 /// Свернуть главное окно (на время «Указать окно»: иначе оно закрывает нужную программу).
+#[cfg(windows)]
 fn minimize_window() {
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MINIMIZE};
     if offscreen() {
@@ -3888,6 +3492,7 @@ fn minimize_window() {
 }
 
 /// Тёмный заголовок окна, как у Windows 11 в тёмной теме.
+#[cfg(windows)]
 fn dark_title_bar() {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE};
     unsafe {
@@ -3900,6 +3505,7 @@ fn dark_title_bar() {
     }
 }
 
+#[cfg(windows)]
 fn single_instance() -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -3931,6 +3537,82 @@ fn single_instance_wait(wait: Duration) -> bool {
     }
 }
 
+/// Запрос по каналу второго запуска и консоли: показать окно, снять защиту, включить (ярлык программы), команды
+/// `shuntway-cli`; в тестовом режиме — события, снимок и журнал окна.
+fn on_request(req: serde_json::Value) -> serde_json::Value {
+    // Команда консоли (`shuntway-cli`): ждёт итога (у каждого подключения свой поток) и отвечает им.
+    if req["cmd"] == "cli" {
+        let args: Vec<String> = req["args"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+        return shuntway::control::handle(&args);
+    }
+    // `--unblock` при работающем приложении: снять ещё раз под блокировкой App — если в этот момент шёл запуск
+    // Xray и он успел вернуть фильтры, они снимутся после него.
+    if req["cmd"] == "unblock" {
+        std::thread::spawn(|| {
+            let r = app().set_firewall(false);
+            let _ = slint::invoke_from_event_loop(move || {
+                match r {
+                    Ok(m) => show_message(m, false),
+                    Err(e) => show_message(tf!("Failed to disable permanent protection: {e}", "Снять постоянную защиту не вышло: {e}"), true),
+                }
+                refresh();
+            });
+        });
+    }
+    if req["cmd"] == "show" {
+        let _ = slint::invoke_from_event_loop(show_window);
+    }
+    // Ярлык программы (`--run`) при выключенной Shuntway: пользователь согласился включить.
+    if req["cmd"] == "enable" {
+        std::thread::spawn(|| {
+            let r = app().set_enabled(true);
+            let _ = slint::invoke_from_event_loop(move || {
+                match r {
+                    Ok(m) => show_message(m, false),
+                    Err(e) => show_message(e, true),
+                }
+                refresh();
+            });
+        });
+    }
+    // Только в тестовом режиме: события мыши и клавиатуры прямо в окно.
+    if req["cmd"] == "ev" && offscreen() {
+        let r = req.clone();
+        let _ = slint::invoke_from_event_loop(move || with_win(|w| test_event(w, &r)));
+    }
+    // Только в тестовом режиме: снимок окна в файл.
+    if req["cmd"] == "shot" && offscreen() {
+        if let Some(path) = req["path"].as_str().map(String::from) {
+            let _ = slint::invoke_from_event_loop(move || with_win(|w| save_snapshot(w, &path)));
+        }
+    }
+    // Тестовый режим: журнал (Shuntway и Xray) — в файл, для разбора проверок.
+    if req["cmd"] == "log" && offscreen() {
+        if let Some(path) = req["path"].as_str() {
+            let _ = std::fs::write(path, app().log.tail(500).join("\n"));
+        }
+    }
+    serde_json::json!({ "ok": true })
+}
+
+/// Сообщения движка (из любого потока) — в поток окна.
+fn on_note(n: Note) {
+    let _ = slint::invoke_from_event_loop(move || match n {
+        Note::Changed => refresh(),
+        Note::Progress => refresh_soon(),
+        Note::Message(m, bad) => show_message(m, bad),
+        Note::UpdatesFound => {
+            show_message(t!("Updates available — Settings → General → \"Check for updates\"", "Есть обновления — Настройки → Общие → «Проверить обновления»").into(), false)
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn main() {
+    linux_main();
+}
+
+#[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Ярлык программы: без прав администратора (программа не должна получить права), окно Shuntway не нужно.
@@ -3972,101 +3654,15 @@ fn main() {
         selfupdate::cleanup(&exe);
         EXE.set(exe).ok();
     }
-    APP.set(Mutex::new(App::load())).ok();
-    // DNS Shuntway (перехват): адреса сайта из списка — в правило до ответа программе. Зовётся из потока DNS.
-    if let Some(m) = APP.get() {
-        if let Ok(mut a) = m.lock() {
-            a.on_site = Some(std::sync::Arc::new(|domain: &str, ips: Vec<std::net::IpAddr>| {
-                if let Some(m) = APP.get() {
-                    if let Ok(mut a) = m.lock() {
-                        a.add_site_ips(domain, ips);
-                    }
-                }
-            }));
-        }
-    }
-    // Xray завершился: вызывается в потоке чтения его вывода (не в окне) — там и разбираемся, без опроса.
-    app().core.on_exit = Some(|run_id, reason| {
-        let msg = app().on_core_exit(run_id, reason);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some((m, bad)) = msg {
-                show_message(m, bad);
-            }
-            refresh();
-        });
-    });
+    engine::init(App::load(), on_note);
 
-    // Канал «показать окно» для второго запуска.
-    let pipe = winsys::serve_pipe(|req| {
-        // `--unblock` при работающем приложении: снять ещё раз под блокировкой App — если в этот момент шёл запуск
-        // Xray и он успел вернуть фильтры, они снимутся после него.
-        if req["cmd"] == "unblock" {
-            std::thread::spawn(|| {
-                let r = app().set_firewall(false);
-                let _ = slint::invoke_from_event_loop(move || {
-                    match r {
-                        Ok(m) => show_message(m, false),
-                        Err(e) => show_message(tf!("Failed to disable permanent protection: {e}", "Снять постоянную защиту не вышло: {e}"), true),
-                    }
-                    refresh();
-                });
-            });
-        }
-        if req["cmd"] == "show" {
-            let _ = slint::invoke_from_event_loop(show_window);
-        }
-        // Ярлык программы (`--run`) при выключенной Shuntway: пользователь согласился включить.
-        if req["cmd"] == "enable" {
-            std::thread::spawn(|| {
-                let r = app().set_enabled(true);
-                let _ = slint::invoke_from_event_loop(move || {
-                    match r {
-                        Ok(m) => show_message(m, false),
-                        Err(e) => show_message(e, true),
-                    }
-                    refresh();
-                });
-            });
-        }
-        // Только в тестовом режиме: события мыши и клавиатуры прямо в окно.
-        if req["cmd"] == "ev" && offscreen() {
-            let r = req.clone();
-            let _ = slint::invoke_from_event_loop(move || with_win(|w| test_event(w, &r)));
-        }
-        // Только в тестовом режиме: снимок окна в файл.
-        if req["cmd"] == "shot" && offscreen() {
-            if let Some(path) = req["path"].as_str().map(String::from) {
-                let _ = slint::invoke_from_event_loop(move || with_win(|w| save_snapshot(w, &path)));
-            }
-        }
-        // Тестовый режим: журнал (Shuntway и Xray) — в файл, для разбора проверок.
-        if req["cmd"] == "log" && offscreen() {
-            if let Some(path) = req["path"].as_str() {
-                let _ = std::fs::write(path, app().log.tail(500).join("\n"));
-            }
-        }
-        serde_json::json!({ "ok": true })
-    });
+    // Канал второго запуска и консоли: показать окно, команды `shuntway-cli`.
+    let pipe = winsys::serve_pipe(on_request);
     if let Err(e) = pipe {
         app().log.push(tf!("failed to open second-instance pipe: {e}", "канал второго запуска не открылся: {e}"));
     }
 
-    // Старт: своего Xray нет (первый запуск) — скачать; Xray запускается, только если «При запуске: сразу включаться».
-    std::thread::spawn(|| {
-        first_run_xray();
-        let r = {
-            let mut a = app();
-            a.detect_caps();
-            if a.s.enabled { a.start() } else { Ok(()) }
-        };
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Err(e) = r {
-                app().log.push(e.clone());
-                show_message(e, true);
-            }
-            refresh();
-        });
-    });
+    engine::startup();
 
     // Трей: события будят приложение сами — без опроса.
     tray_icon::TrayIconEvent::set_event_handler(Some(|ev| {
@@ -4081,13 +3677,6 @@ fn main() {
         Err(e) => app().log.push(tf!("failed to create tray icon: {e}", "значок в трее не создан: {e}")),
     }
     refresh();
-    schedule_update_check();
-    if !app().s.subs.is_empty() {
-        slint::Timer::single_shot(Duration::from_secs(15), schedule_subs);
-    }
-    if !app().s.used_autos().is_empty() {
-        slint::Timer::single_shot(Duration::from_secs(20), schedule_autos);
-    }
 
     if !tray_only {
         show_window();
@@ -4118,6 +3707,7 @@ fn main() {
 }
 
 /// `shuntway.exe --unblock`: запасной выход — снять защиту от утечек, даже если окно не открывается.
+#[cfg(windows)]
 fn unblock() {
     use windows::core::PCWSTR;
     use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_ICONINFORMATION, MB_OK};

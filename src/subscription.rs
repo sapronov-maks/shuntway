@@ -178,7 +178,7 @@ pub fn default_hwid() -> String {
 
 #[cfg(windows)]
 fn machine_guid() -> Option<String> {
-    crate::winsys::reg_string(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
+    crate::sys::reg_string(r"SOFTWARE\Microsoft\Cryptography", "MachineGuid")
 }
 
 #[cfg(not(windows))]
@@ -200,7 +200,7 @@ pub fn proxy_id(sub_id: &str, section: &str, key: &str) -> String {
 fn os_version() -> String {
     #[cfg(windows)]
     {
-        let build = crate::winsys::reg_string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
+        let build = crate::sys::reg_string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuildNumber")
             .and_then(|b| b.parse::<u32>().ok())
             .unwrap_or(0);
         if build >= 22000 { "11".into() } else { "10".into() }
