@@ -260,7 +260,7 @@ pub fn latin_key(text: &str) -> Option<char> {
     if chars.next().is_some() {
         return None;
     }
-    const ROWS: [(&str, &str); 3] = [("йцукенгшщзхъ", "qwertyuiop[]"), ("фывапролджэ", "asdfghjkl;'"), ("ячсмитьбю", "zxcvbnm,.")];
+    const ROWS: [(&str, &str); 3] = [("йцукенгшщзхъ", "qwertyuiop[]"), ("фывапролджэ", "asdfghjkl;'"), ("ячсмитьбю", "zxcvbnm,.")]; // i18n: keep
     for (ru, lat) in ROWS {
         if let Some(i) = ru.chars().position(|x| x == c) {
             return lat.chars().nth(i).filter(|l| l.is_ascii_alphabetic());

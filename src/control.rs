@@ -16,10 +16,8 @@ pub fn help() -> String {
     let mut h = help_common().to_string();
     #[cfg(target_os = "linux")]
     h.push_str(t!(
-        "\n\nLinux server: shuntway-cli daemon — Shuntway without a window (systemd service);\n\
-         shuntway-cli unblock — remove permanent leak protection even if Shuntway is not running.",
-        "\n\nСервер Linux: shuntway-cli daemon — Shuntway без окна (служба systemd);\n\
-         shuntway-cli unblock — снять постоянную защиту, даже если Shuntway не запущена."
+        "\n\nLinux server: shuntway-cli daemon — Shuntway without a window (systemd service);\nshuntway-cli unblock — remove permanent leak protection even if Shuntway is not running.",
+        "\n\nСервер Linux: shuntway-cli daemon — Shuntway без окна (служба systemd);\nshuntway-cli unblock — снять постоянную защиту, даже если Shuntway не запущена."
     ));
     h
 }
@@ -97,11 +95,11 @@ pub fn handle(args: &[String]) -> Value {
 pub fn cli_hints(text: &str) -> String {
     const MAP: [(&str, &str); 6] = [
         ("Settings → General → \"Check for updates\"", "shuntway-cli update"),
-        ("Настройки → Общие → «Проверить обновления»", "shuntway-cli update"),
+        ("Настройки → Общие → «Проверить обновления»", "shuntway-cli update"), // i18n: keep
         ("disable: Settings → General", "disable: shuntway-cli leak off"),
-        ("снять: Настройки → Общие", "снять: shuntway-cli leak off"),
+        ("снять: Настройки → Общие", "снять: shuntway-cli leak off"), // i18n: keep
         ("right-click a proxy → \"Enable\"", "shuntway-cli vpn <proxy>"),
-        ("правый клик по прокси → «Включить»", "shuntway-cli vpn <прокси>"),
+        ("правый клик по прокси → «Включить»", "shuntway-cli vpn <прокси>"), // i18n: keep
     ];
     MAP.iter().fold(text.to_string(), |t, (gui, cli)| t.replace(gui, cli))
 }
