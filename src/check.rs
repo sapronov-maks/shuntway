@@ -430,10 +430,11 @@ mod tests {
     fn busy_detects_owner() {
         // Порт, свободный и для UDP: Windows (Hyper-V/WSL) резервирует диапазоны UDP поверх случайных портов TCP —
         // такой порт после закрытия всё равно «занят» (и это правильный ответ port_busy, но не то, что проверяем).
-        let (l, port) = (0..50)
-            .find_map(|_| {
-                let l = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
-                let port = l.local_addr().ok()?.port();
+        // Перебор подряд вне диапазона случайных портов (49152+, куда Windows и кладёт резервы): случайные порты
+        // TCP порой все 50 раз попадали в зарезервированный для UDP диапазон.
+        let (l, port) = (20000u16..24000)
+            .find_map(|port| {
+                let l = std::net::TcpListener::bind(("127.0.0.1", port)).ok()?;
                 std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
                 Some((l, port))
             })
