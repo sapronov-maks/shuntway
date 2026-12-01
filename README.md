@@ -21,6 +21,12 @@ Settings → General.
   any apps, all of the computer's traffic goes through Xray (extra load; VPNs of other programs do not work). If a
   program supports a proxy, point it at a Shuntway port instead; interception is for games, launchers and
   programs without proxy settings.
+  **Proxy shortcut** (the second way, "How to run" when adding an app): the "<app> Shuntway" shortcut on the
+  desktop starts the app with the proxy of its own port at once — no interception, no load, in any mode. The app
+  gets `HTTP(S)_PROXY`, `ALL_PROXY` and similar variables (its helper processes inherit them), and Electron or
+  Chromium apps also get proxy flags. It starts without admin rights; if Shuntway is off, it offers to turn it on
+  first. Fits console tools and Electron/Chromium apps (VS Code, Discord and the like); games, Steam, Battle.net,
+  voice and Microsoft Store apps need interception.
 - **Sites**: route a domain (with subdomains) or an IP address through an exit. A site is recognised by the DNS
   answer: Shuntway remembers its addresses and sends only them through the exit. With no apps in the list, only
   the listed sites go through Shuntway, and everything else works as without it.
@@ -56,7 +62,7 @@ Settings → General.
 
 | Ports | Settings |
 |---|---|
-| ![Local proxy ports, each with its own exit](screenshots/ports-en.png) | ![Language, startup, updates and leak protection](screenshots/general-en.png) |
+| ![Local proxy ports, each with its own exit](screenshots/ports-en.png) | ![Updates, leak protection, settings backup](screenshots/general-en.png) |
 
 Screenshots use example addresses (203.0.113.x, 198.51.100.x).
 
