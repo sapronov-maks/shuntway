@@ -17,8 +17,13 @@ Settings → General.
   app with proxy settings at a port.
 - **Apps**: route a program through an exit without touching its settings. You can pick it from running
   programs, click its window or browse to its `.exe`. The whole program folder is caught, so its helper
-  processes go the same way.
-- **Sites**: route a domain (with subdomains) or an IP address through an exit.
+  processes go the same way. The cost: Windows routes traffic by address, not by program, so while the list has
+  any apps, all of the computer's traffic goes through Xray (extra load; VPNs of other programs do not work). If a
+  program supports a proxy, point it at a Shuntway port instead; interception is for games, launchers and
+  programs without proxy settings.
+- **Sites**: route a domain (with subdomains) or an IP address through an exit. A site is recognised by the DNS
+  answer: Shuntway remembers its addresses and sends only them through the exit. With no apps in the list, only
+  the listed sites go through Shuntway, and everything else works as without it.
 - **Modes** (top right of the window, also in the tray menu):
 
   | Mode | What goes through a proxy |
@@ -33,16 +38,21 @@ Settings → General.
   parameter). Check them with a button: latency, exit IP and country. VLESS supports Reality or TLS, TCP with
   Vision or Mux, XHTTP (including `extra`), WebSocket and gRPC. A SOCKS5 proxy can have **Block UDP** for servers
   without UDP: as with HTTP proxies, UDP is blocked at once and never goes direct.
-- **Leak protection** (optional, off by default). While it is on, only Xray can reach the internet. If Xray stops,
-  the app is turned off or closed, there is no internet. The local network keeps working. It uses Windows
-  Filtering Platform filters and never changes the Windows firewall rules.
+- **Leak protection** comes in two parts, both made of Windows Filtering Platform filters (the Windows firewall
+  rules are never changed):
+  - **temporary**: always on by itself while an interception mode runs. In "All…" modes only Xray reaches the
+    internet; in "Ports and apps" with sites, DNS goes only through Shuntway. It lives only while Shuntway runs:
+    on exit, crash, restart or power failure Windows removes it by itself;
+  - **permanent** (optional, off by default): only Xray can reach the internet in any mode, also while the app is
+    off or closed, and after a restart until Shuntway starts. The local network keeps working.
 - **Updates**: on first start Shuntway downloads the latest Xray by itself. Once a day it checks GitHub for new
   versions of Xray and of Shuntway itself and only tells you: a dot on Settings and a note in the tray tooltip.
   Nothing is installed until you click **Check for updates**, which installs everything new at once: Xray is
   checked against your settings first, and Shuntway replaces its exe and restarts. Every download is verified by
   its SHA-256 checksum. The previous Xray version is kept for rollback, and only two versions are kept.
 - **Quiet**: apart from that daily check, nothing runs in the background.
-- Windows proxy settings, WinHTTP, DNS and the firewall are left as they are.
+- Windows settings are left as they are: proxy, WinHTTP, adapter DNS, firewall rules. Temporary protection and
+  site routes into the interception adapter exist only while Shuntway runs.
 
 | Ports | Settings |
 |---|---|
@@ -69,8 +79,8 @@ Settings are stored in `%APPDATA%\Shuntway\settings.json`. Proxy passwords are k
 Xray and working files are stored in `%LOCALAPPDATA%\Shuntway\`. A settings backup (**Save to file…**) also has
 passwords in plain text, so keep it private.
 
-If leak protection has cut off your internet, open the window (the tray icon, or run `shuntway.exe` again) and
-turn off **Settings → General → Leak protection → Internet via Xray only**. If the window won't open at all, run
+If permanent protection has cut off your internet, open the window (the tray icon, or run `shuntway.exe` again) and
+turn off **Settings → General → Leak protection → Permanent protection**. If the window won't open at all, run
 `shuntway.exe --unblock`: it removes the filters the same way.
 
 ## Build

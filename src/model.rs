@@ -117,6 +117,44 @@ pub struct Settings {
     pub language: Language,
     /// Последняя проверка обновлений (секунды Unix): суточная проверка считает от неё.
     pub last_update_check: u64,
+    /// Подписки провайдеров: их серверы — в группах с `Group::sub`.
+    pub subs: Vec<crate::subscription::Subscription>,
+    /// Вид окна: что свёрнуто в списке групп, ширина списка.
+    pub view: View,
+    /// «Не давать программам обходить DNS Shuntway» (пока есть правила сайтов в режиме с перехватом): Firefox —
+    /// штатный сигнал выключить свой DoH, известные серверы шифрованного DNS — в блок. По умолчанию — да.
+    #[serde(default = "yes")]
+    pub block_dns_bypass: bool,
+    /// Время работы (не сохраняется): DNS Shuntway для перехвата — его порт (0 — не нужен), входы Xray к выходам для
+    /// шифрованного DNS через них (выход → порт), адреса сайтов из ответов DNS (домен → адреса).
+    #[serde(skip)]
+    pub dns_port: u16,
+    #[serde(skip)]
+    pub dns_up: std::collections::BTreeMap<String, u16>,
+    #[serde(skip)]
+    pub site_ips: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Вид окна (только запоминание, на работу не влияет).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct View {
+    /// Свёрнуто/развёрнуто не так, как по умолчанию (подписка — развёрнута, заголовок подписки — свёрнут):
+    /// ключ (`sub:<id>` или `hdr:<id>:<название>`) → развёрнуто.
+    pub folds: std::collections::BTreeMap<String, bool>,
+    /// Ширина списка групп, пикселей; 0 — по умолчанию.
+    pub sidebar: u32,
+}
+
+impl View {
+    /// Развёрнут ли пункт: подписка — по умолчанию да, заголовок внутри — нет.
+    pub fn open(&self, key: &str) -> bool {
+        self.folds.get(key).copied().unwrap_or(key.starts_with("sub:"))
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -125,6 +163,67 @@ pub struct Group {
     pub id: String,
     pub name: String,
     pub proxies: Vec<Proxy>,
+    /// Группа подписки (id из `Settings::subs`); пусто — обычная группа.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sub: String,
+    /// Раздел подписки, из которого группа (по нему группа находится при обновлении).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub section: String,
+    /// Те же серверы, что у раздела с этим названием (заголовок-повтор провайдера, например «⬇️ Reserve ⬇️» = «Auto»):
+    /// подсказка.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub same_as: String,
+    /// Автовыбор: у группы есть выход «Авто» (`subscription::auto_id`) — один сервер группы, который Shuntway
+    /// выбирает сама по проверкам. У разделов подписки с автовыбором провайдера включён сразу.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
+    /// Настройки и состояние автовыбора.
+    #[serde(skip_serializing_if = "AutoSettings::is_default")]
+    pub autosel: AutoSettings,
+}
+
+/// Автовыбор группы. Проверяется вся группа или ничего; в фоне — только пока «Авто» группы где-то выбран.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct AutoSettings {
+    /// Проверять всю группу раз в N минут; 0 — не проверять в фоне (выбор — по последней проверке).
+    pub every: u32,
+    /// Лёгкая проверка: только подключение к серверу (жив ли), без запроса через него.
+    pub light: bool,
+    /// Переходить и на заметно более быстрый сервер (иначе — только когда текущий не отвечает).
+    pub faster: bool,
+    /// Сервер, выбранный сейчас (id прокси группы).
+    pub pick: String,
+    /// Последняя проверка группы для автовыбора, unix-время.
+    pub checked: u64,
+}
+
+impl AutoSettings {
+    pub fn is_default(&self) -> bool {
+        *self == AutoSettings::default()
+    }
+
+    /// Включаемый автовыбор: всю группу раз в 15 минут полной проверкой, переход — только при падении.
+    pub fn on() -> AutoSettings {
+        AutoSettings { every: 15, ..Default::default() }
+    }
+}
+
+impl Group {
+    /// Сервер для «Авто»: выбранный, пока он есть и не помечен «не отвечает»; иначе лучший по последней проверке;
+    /// не проверяли — первый живой.
+    pub fn auto_pick(&self) -> Option<&Proxy> {
+        let live = || self.proxies.iter().filter(|p| !p.gone);
+        let failed = |p: &Proxy| p.check.as_ref().is_some_and(|c| !c.ok);
+        if let Some(p) = live().find(|p| p.id == self.autosel.pick && !failed(p)) {
+            return Some(p);
+        }
+        live()
+            .filter(|p| p.check.as_ref().is_some_and(|c| c.ok))
+            .min_by_key(|p| p.check.as_ref().map(|c| c.ms).unwrap_or(u32::MAX))
+            .or_else(|| live().find(|p| !failed(p)))
+            .or_else(|| live().next())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -137,6 +236,9 @@ pub struct Proxy {
     pub kind: ProxyKind,
     #[serde(default)]
     pub check: Option<Check>,
+    /// Сервер пропал из подписки, но на него есть правила: остаётся (серым), пока пользователь не выберет другой.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
 }
 
 // VLESS крупнее HTTP/SOCKS (сотня байт на прокси) — на 500 прокси это ничто, упаковка в Box не нужна.
@@ -147,6 +249,8 @@ pub enum ProxyKind {
     Http(ProxyServer),
     Socks(ProxyServer),
     Vless(Vless),
+    /// Выход Xray как его дал провайдер подписки (любой протокол и транспорт).
+    Xray(XrayOutbound),
 }
 
 impl ProxyKind {
@@ -157,6 +261,7 @@ impl ProxyKind {
             ProxyKind::Http(_) => false,
             ProxyKind::Socks(s) => !s.block_udp,
             ProxyKind::Vless(_) => true,
+            ProxyKind::Xray(x) => x.protocol() != "http",
         }
     }
 
@@ -166,6 +271,17 @@ impl ProxyKind {
             ProxyKind::Http(_) => "HTTP",
             ProxyKind::Socks(_) => "SOCKS5",
             ProxyKind::Vless(_) => "VLESS",
+            ProxyKind::Xray(x) => match x.protocol() {
+                "vless" => "VLESS",
+                "vmess" => "VMess",
+                "trojan" => "Trojan",
+                "shadowsocks" => "Shadowsocks",
+                "socks" => "SOCKS5",
+                "http" => "HTTP",
+                "hysteria" => "Hysteria2",
+                "wireguard" => "WireGuard",
+                _ => "Xray",
+            },
         }
     }
 
@@ -174,6 +290,10 @@ impl ProxyKind {
         let (h, p) = match self {
             ProxyKind::Http(s) | ProxyKind::Socks(s) => (s.address.as_str(), s.port),
             ProxyKind::Vless(v) => (v.address.as_str(), v.port),
+            ProxyKind::Xray(x) => {
+                let (h, p) = x.endpoint_parts();
+                return if h.contains(':') { format!("[{h}]:{p}") } else { format!("{h}:{p}") };
+            }
         };
         if h.contains(':') { format!("[{h}]:{p}") } else { format!("{h}:{p}") }
     }
@@ -186,7 +306,7 @@ impl ProxyKind {
         let (scheme, s) = match self {
             ProxyKind::Http(s) => (if s.tls { "https" } else { "http" }, s),
             ProxyKind::Socks(s) => ("socks5", s),
-            ProxyKind::Vless(_) => return None,
+            ProxyKind::Vless(_) | ProxyKind::Xray(_) => return None,
         };
         let auth = if s.user.is_empty() {
             String::new()
@@ -194,6 +314,48 @@ impl ProxyKind {
             format!("{}:{}@", utf8_percent_encode(&s.user, USERINFO), utf8_percent_encode(&s.pass, USERINFO))
         };
         Some(format!("{scheme}://{auth}{}", self.endpoint()))
+    }
+}
+
+/// Выход Xray целиком, без тега (его Shuntway ставит свой). Хранится как дал провайдер: так проходят и новые
+/// поля Xray (finalmask, шифрование VLESS), которых Shuntway не знает.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct XrayOutbound {
+    pub outbound: Value,
+}
+
+impl XrayOutbound {
+    /// Из выхода в конфиге провайдера: тег и ссылки на другие его выходы (цепочки) убираются — у нас их нет.
+    pub fn from_provider(o: &Value) -> Option<Self> {
+        let mut o = o.clone();
+        let m = o.as_object_mut()?;
+        m.get("protocol")?.as_str().filter(|p| !p.is_empty())?;
+        m.remove("tag");
+        m.remove("proxySettings");
+        if let Some(so) = m.get_mut("streamSettings").and_then(|s| s.get_mut("sockopt")).and_then(Value::as_object_mut) {
+            so.remove("dialerProxy");
+        }
+        Some(XrayOutbound { outbound: o })
+    }
+
+    pub fn protocol(&self) -> &str {
+        self.outbound["protocol"].as_str().unwrap_or("")
+    }
+
+    /// Адрес и порт сервера: `vnext` (VLESS/VMess), `servers` (Trojan, SS, SOCKS, HTTP) или прямо в `settings`.
+    pub fn endpoint_parts(&self) -> (String, u16) {
+        let s = &self.outbound["settings"];
+        let first = [&s["vnext"][0], &s["servers"][0], s].into_iter().find(|x| x.get("address").is_some()).unwrap_or(&Value::Null);
+        let addr = first["address"].as_str().unwrap_or("").to_string();
+        let port = first["port"].as_u64().or_else(|| first["port"].as_str().and_then(|p| p.parse().ok())).unwrap_or(0);
+        (addr, u16::try_from(port).unwrap_or(0))
+    }
+
+    /// Выход для конфига с нашим тегом.
+    pub fn with_tag(&self, tag: &str) -> Value {
+        let mut o = self.outbound.clone();
+        o["tag"] = Value::String(tag.to_string());
+        o
     }
 }
 
@@ -210,6 +372,13 @@ pub struct Check {
     pub colo: String,
     /// Когда, «ЧЧ:ММ».
     pub at: String,
+    /// Лёгкая проверка (только подключение к серверу): адрес выхода и страна — от прошлой полной.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub light: bool,
+    /// Сервер умеет IPv6 (запрос через него к IPv6-адресу Cloudflare). None — эта проверка IPv6 не смотрела (прежний
+    /// результат сохраняется, `App::set_check`); не известно — считаем «нет»: DNS отдаёт только IPv4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -219,7 +388,7 @@ pub struct Vless {
     pub port: u16,
     pub id: String,
     pub flow: String,
-    /// tcp | xhttp | ws | grpc
+    /// tcp | xhttp | ws | grpc | httpupgrade
     pub network: String,
     /// reality | tls | none
     pub security: String,
@@ -228,13 +397,29 @@ pub struct Vless {
     pub public_key: String,
     pub short_id: String,
     pub spider_x: String,
+    /// Reality ML-DSA-65 (pqv=).
+    pub pqv: String,
     pub path: String,
     pub host: String,
-    /// Режим XHTTP: auto | packet-up | stream-up | stream-one
+    /// Режим XHTTP (auto | packet-up | stream-up | stream-one) или gRPC (multi).
     pub mode: String,
+    /// gRPC authority.
+    pub authority: String,
     pub alpn: String,
+    /// VLESS encryption (none или mlkem768x25519plus...).
+    pub encryption: String,
+    /// TLS ECH (echConfigList).
+    pub ech: String,
+    /// TLS pinnedPeerCertSha256 (pcs=).
+    pub pcs: String,
+    /// TLS verifyPeerCertByName (vcn=).
+    pub vcn: String,
     /// Mux (только без Vision).
     pub mux: bool,
+    /// Дробить первый пакет TLS (ClientHello) на куски по 10–20 байт (`finalmask` fragment): так DPI труднее
+    /// узнать соединение. Только на этом компьютере, сервер не меняется. Только с Reality или TLS.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fragment: bool,
     /// Доп. настройки XHTTP из ссылки (`extra`, объект JSON): лимиты XMUX и пр. Xray получает их как есть
     /// (`xhttpSettings.extra`). Только для XHTTP; нет — `null`.
     #[serde(skip_serializing_if = "Value::is_null")]
@@ -284,6 +469,24 @@ pub struct Program {
     /// Отдельные файлы: полный путь, или имя для общих (`node.exe`).
     pub files: Vec<String>,
     pub target: Target,
+    /// Не перехват, а «Ярлык с прокси»: программа запускается ярлыком (`shuntway.exe --run`) сразу с прокси —
+    /// перехват всего трафика ради неё не нужен.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub launch: Option<Launch>,
+}
+
+/// «Ярлык с прокси» программы.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Launch {
+    /// Что запускать: полный путь к `.exe`. Программа обновилась в новую папку — ищется заново (`--run`).
+    pub exe: String,
+    /// Electron/Chromium: ещё и флаги прокси в командной строке (обычным программам их передавать нельзя).
+    pub chromium: bool,
+    /// Свой порт программы на 127.0.0.1 (HTTP и SOCKS5) — заводит Shuntway, номер постоянный.
+    pub port: u16,
+    /// Ярлык ещё и в меню «Пуск» (на рабочем столе — всегда).
+    pub start_menu: bool,
 }
 
 impl Program {
@@ -361,9 +564,10 @@ impl Settings {
     /// Настройки первого запуска: тестовые порты 18118+.
     pub fn first_run() -> Self {
         Settings {
-            groups: vec![Group { id: "g1".into(), name: t!("My VPN", "Мои VPN").into(), proxies: vec![] }],
+            groups: vec![Group { id: "g1".into(), name: t!("My VPN", "Мои VPN").into(), ..Default::default() }],
             ports: vec![],
             api_port: 18180,
+            block_dns_bypass: true,
             ..Default::default()
         }
     }
@@ -406,6 +610,7 @@ impl Settings {
         match t {
             Target::Direct => DIRECT.into(),
             Target::Proxy(id) if self.proxy(id).is_some() => id.clone(),
+            Target::Proxy(id) if self.auto_group(id).is_some() => self.auto_group(id).and_then(Group::auto_pick).map(|p| p.id.clone()).unwrap(),
             Target::Proxy(_) => BLOCK.into(),
             Target::Port(n) => match self.port(*n).map(|p| &p.target) {
                 Some(t @ (Target::Direct | Target::Proxy(_))) => self.out_tag(t),
@@ -418,8 +623,67 @@ impl Settings {
     pub fn vpn_tag(&self) -> String {
         match &self.vpn {
             Some(id) if self.proxy(id).is_some() => id.clone(),
+            Some(id) if self.auto_group(id).is_some() => self.auto_group(id).and_then(Group::auto_pick).map(|p| p.id.clone()).unwrap(),
             _ => BLOCK.into(),
         }
+    }
+
+    /// Группа выхода «Авто» по его id (`subscription::auto_id`): есть, пока у группы включён автовыбор и в ней есть
+    /// живой сервер.
+    pub fn auto_group(&self, id: &str) -> Option<&Group> {
+        let gid = id.strip_prefix(crate::subscription::AUTO_PREFIX)?;
+        self.groups.iter().find(|g| g.id == gid && g.auto && g.proxies.iter().any(|p| !p.gone))
+    }
+
+    /// Дочерние группы: у заголовка подписки — разделы под ним (до следующего заголовка, порядок провайдера).
+    pub fn children(&self, gid: &str) -> Vec<String> {
+        let Some(g) = self.groups.iter().find(|g| g.id == gid) else { return Vec::new() };
+        let Some(sub) = self.subs.iter().find(|x| x.id == g.sub) else { return Vec::new() };
+        let Some(i) = sub.layout.iter().position(|x| x.header && x.name == g.section) else { return Vec::new() };
+        sub.layout[i + 1..]
+            .iter()
+            .take_while(|x| !x.header)
+            .filter_map(|x| self.groups.iter().find(|c| c.sub == g.sub && c.section == x.name))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// Цели, которые действуют сейчас: Shuntway включена, и в этом режиме они в работе. «Только порты» — порты;
+    /// «Порты и программы», «Всё, кроме…» — порты, программы, сайты (+ выход VPN во «Всё, кроме…»); «Всё через
+    /// VPN» — только выход VPN (порты идут через него же).
+    pub fn active_targets(&self) -> impl Iterator<Item = &Target> + '_ {
+        let on = self.enabled;
+        let ports = on && self.mode != Mode::AllVpn;
+        let rules = on && self.needs_tun() && self.mode.uses_rules();
+        self.ports
+            .iter()
+            .filter(move |_| ports)
+            .map(|p| &p.target)
+            .chain(self.programs.iter().filter(move |_| rules).map(|p| &p.target))
+            .chain(self.sites.iter().filter(move |_| rules).map(|p| &p.target))
+    }
+
+    /// Прокси (или «Авто») цели: «как порт N» — цель порта N.
+    fn target_proxy<'a>(&'a self, t: &'a Target) -> Option<&'a str> {
+        match t {
+            Target::Proxy(id) => Some(id.as_str()),
+            Target::Port(n) => match self.port(*n).map(|p| &p.target) {
+                Some(Target::Proxy(id)) => Some(id.as_str()),
+                _ => None,
+            },
+            Target::Direct => None,
+        }
+    }
+
+    /// Выходы «Авто», которые сейчас где-то выбраны (порт, программа, сайт, VPN): только их группы проверяются в фоне.
+    pub fn used_autos(&self) -> Vec<&Group> {
+        let mut ids: Vec<&str> = self.active_targets().filter_map(|t| self.target_proxy(t)).collect();
+        if self.enabled && self.mode.uses_vpn() {
+            ids.extend(self.vpn.as_deref());
+        }
+        ids.sort();
+        ids.dedup();
+        ids.into_iter().filter_map(|id| self.auto_group(id)).collect()
     }
 
     /// Прокси под этим тегом без UDP: HTTP или SOCKS5 с «Блокировать UDP» (UDP через него — сразу в блок).
@@ -427,13 +691,80 @@ impl Settings {
         self.proxy(tag).is_some_and(|p| !p.kind.udp())
     }
 
+    /// Нужен ли DNS Shuntway: режим с перехватом и либо «Всё…» (DNS через выход VPN), либо есть правила сайтов.
+    pub fn needs_dns(&self) -> bool {
+        self.needs_tun() && (self.mode.uses_vpn() || (self.mode.uses_rules() && !self.sites.is_empty()))
+    }
+
+    /// Выходы, через которые Shuntway спрашивает DNS: выход VPN (в «Всё…») и выходы сайтов из списка.
+    pub fn dns_exits(&self) -> Vec<String> {
+        if !self.needs_dns() {
+            return Vec::new();
+        }
+        let mut v = Vec::new();
+        if self.mode.uses_vpn() {
+            v.push(self.vpn_tag());
+        }
+        if self.mode.uses_rules() {
+            v.extend(self.sites.iter().map(|x| self.out_tag(&x.target)));
+        }
+        let mut v: Vec<String> = v.into_iter().filter(|id| self.proxy(id).is_some()).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+
     /// Нужен ли перехват (TUN) в текущем режиме.
     pub fn needs_tun(&self) -> bool {
         match self.mode {
             Mode::PortsOnly => false,
             Mode::AllExcept | Mode::AllVpn => true,
-            Mode::PortsPrograms => !self.programs.is_empty() || !self.sites.is_empty(),
+            Mode::PortsPrograms => self.intercepted().next().is_some() || !self.sites.is_empty(),
         }
+    }
+
+    /// Перехват только для сайтов из списка («Порты и программы» без программ): в адаптер перехвата идут только адреса
+    /// этих сайтов (маршрутами на лету, `site_nets`) и DNS, остальное — мимо Shuntway, как без неё. С программами так
+    /// нельзя: Windows выбирает маршрут по адресу, а не по программе, — нужен перехват всего.
+    /// С постоянной защитой — нет: она пускает в интернет только Xray и перехват, и всё мимо перехвата осталось бы
+    /// без сети (а в «Порты и программы» оно должно идти напрямую).
+    pub fn routes_only(&self) -> bool {
+        self.mode == Mode::PortsPrograms && self.intercepted().next().is_none() && !self.sites.is_empty() && !self.firewall
+    }
+
+    /// Программы под перехватом (не «Ярлык с прокси»).
+    pub fn intercepted(&self) -> impl Iterator<Item = &Program> {
+        self.programs.iter().filter(|p| p.launch.is_none())
+    }
+
+    /// Порты программ с ярлыком (свои, на 127.0.0.1).
+    pub fn launch_ports(&self) -> impl Iterator<Item = (&Program, u16)> {
+        self.programs.iter().filter_map(|p| p.launch.as_ref().filter(|l| l.port != 0).map(|l| (p, l.port)))
+    }
+
+    /// Подсети сайтов из списка для маршрутов в перехват: заданные адресами в самом сайте и адреса из ответов DNS
+    /// Shuntway. `ipv6` — есть ли IPv6 у перехвата (нет — IPv6-маршрутам некуда вести).
+    pub fn site_nets(&self, ipv6: bool) -> std::collections::BTreeSet<(std::net::IpAddr, u8)> {
+        let mut v = std::collections::BTreeSet::new();
+        let mut add = |t: &str| {
+            let (a, b) = t.split_once('/').map(|(a, b)| (a, b.parse::<u8>().ok())).unwrap_or((t, None));
+            if let Ok(ip) = a.parse::<std::net::IpAddr>() {
+                if ip.is_ipv4() || ipv6 {
+                    v.insert((ip, b.unwrap_or(if ip.is_ipv4() { 32 } else { 128 })));
+                }
+            }
+        };
+        for x in &self.sites {
+            for a in x.all().filter_map(|t| parse_address(t)) {
+                if let Address::Ip(i) = a {
+                    add(&i);
+                }
+            }
+            for i in self.site_ips.get(&x.domain.to_ascii_lowercase()).into_iter().flatten() {
+                add(i);
+            }
+        }
+        v
     }
 
     /// Новый id: латиница из подсказки, не занятый другими прокси и группами.
@@ -500,7 +831,7 @@ mod legacy {
         for e in v["exits"].as_array().into_iter().flatten() {
             let Some(id) = e["id"].as_str() else { continue };
             let Ok(kind) = serde_json::from_value::<ProxyKind>(e["kind"].clone()) else { continue };
-            proxies.push(Proxy { id: id.into(), name: e["name"].as_str().unwrap_or("").into(), kind, check: None });
+            proxies.push(Proxy { id: id.into(), name: e["name"].as_str().unwrap_or("").into(), kind, check: None, gone: false });
         }
         s.groups[0].proxies = proxies;
         for p in v["ports"].as_array().into_iter().flatten() {
@@ -520,7 +851,7 @@ mod legacy {
                 _ if value.is_empty() => continue,
                 _ => (String::new(), vec![value]),
             };
-            s.programs.push(Program { name: p["name"].as_str().unwrap_or("").into(), root, files, target: target(p["exit"].as_str().unwrap_or("")) });
+            s.programs.push(Program { name: p["name"].as_str().unwrap_or("").into(), root, files, target: target(p["exit"].as_str().unwrap_or("")), launch: None });
         }
         for x in v["sites"].as_array().into_iter().flatten() {
             let Some(d) = x["domain"].as_str() else { continue };
@@ -554,8 +885,8 @@ mod tests {
 
     pub fn sample() -> Settings {
         let mut s = Settings::first_run();
-        s.groups[0].proxies.push(Proxy { id: "nl".into(), name: "NL :8001".into(), kind: http("203.0.113.10", 8001), check: None });
-        s.groups.push(Group { id: "g2".into(), name: "GitHub".into(), proxies: vec![Proxy { id: "gh1".into(), name: String::new(), kind: http("203.0.113.10", 8080), check: None }] });
+        s.groups[0].proxies.push(Proxy { id: "nl".into(), name: "NL :8001".into(), kind: http("203.0.113.10", 8001), check: None, gone: false });
+        s.groups.push(Group { id: "g2".into(), name: "GitHub".into(), proxies: vec![Proxy { id: "gh1".into(), name: String::new(), kind: http("203.0.113.10", 8080), check: None, gone: false }], ..Default::default() });
         s.ports.push(Port { listen: loopback(), port: 18119, name: "Browser".into(), target: Target::Proxy("nl".into()), sites: false });
         s
     }
@@ -592,7 +923,7 @@ mod tests {
 
     #[test]
     fn program_values() {
-        let p = Program { name: "A".into(), root: r"C:\Apps\A".into(), files: vec![r"C:\x\cli.exe".into(), "node.exe".into()], target: Target::Direct };
+        let p = Program { name: "A".into(), root: r"C:\Apps\A".into(), files: vec![r"C:\x\cli.exe".into(), "node.exe".into()], target: Target::Direct, launch: None };
         assert_eq!(p.xray_process(), vec!["C:/Apps/A/", "C:/x/cli.exe", "node"]);
     }
 
@@ -639,5 +970,52 @@ mod tests {
         assert_eq!(s.new_id("NL"), "nl-2");
         assert_eq!(s.new_id("203.0.113.10"), "203-0-113-10");
         assert_eq!(s.new_id("direct"), "p");
+    }
+
+    #[test]
+    fn old_settings_vless_without_new_fields() {
+        let v = json!({
+            "groups": [{
+                "id": "g1",
+                "name": "My VPN",
+                "proxies": [{
+                    "id": "v1",
+                    "name": "Old VLESS",
+                    "kind": {
+                        "type": "vless",
+                        "address": "203.0.113.10",
+                        "port": 443,
+                        "id": "11111111-2222-3333-4444-555555555555",
+                        "flow": "xtls-rprx-vision",
+                        "network": "tcp",
+                        "security": "reality",
+                        "sni": "example.org",
+                        "fingerprint": "chrome",
+                        "public_key": "KEY",
+                        "short_id": "ab12",
+                        "spider_x": "/",
+                        "path": "",
+                        "host": "",
+                        "mode": "",
+                        "alpn": "",
+                        "mux": false
+                    }
+                }]
+            }],
+            "ports": [],
+            "api_port": 18180
+        });
+        let s = Settings::from_json(v).unwrap();
+        let ProxyKind::Vless(vl) = &s.groups[0].proxies[0].kind else { panic!() };
+        assert_eq!(vl.address, "203.0.113.10");
+        assert_eq!(vl.sni, "example.org");
+        assert_eq!(vl.flow, "xtls-rprx-vision");
+        assert_eq!(vl.encryption, "");
+        assert_eq!(vl.pqv, "");
+        assert_eq!(vl.ech, "");
+        assert_eq!(vl.pcs, "");
+        assert_eq!(vl.vcn, "");
+        assert_eq!(vl.authority, "");
+        assert!(vl.extra.is_null());
     }
 }

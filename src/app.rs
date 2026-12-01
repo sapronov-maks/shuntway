@@ -4,11 +4,17 @@
 use crate::core::{self, Core, Log};
 use crate::model::*;
 use crate::xrayconf::{self, Caps};
+use crate::subscription::{self, Fetched, Subscription};
 use crate::{firewall, import, links, paths, updater, winsys};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub struct App {
+    /// DNS Shuntway для перехвата (`dns.rs`): работает, пока нужен (`Settings::needs_dns`).
+    dns: Option<crate::dns::Server>,
+    dns_plan: std::sync::Arc<std::sync::RwLock<crate::dns::Plan>>,
+    /// Что делать с адресами сайта из списка (окно ставит: взять App и `add_site_ips`). Вызывается из потока DNS.
+    pub on_site: Option<crate::dns::OnSite>,
     pub s: Settings,
     pub core: Core,
     pub log: Log,
@@ -25,8 +31,13 @@ pub struct App {
     last_recover: Option<std::time::Instant>,
     /// Под какие пути программ последний раз ставилась защита — не пересобирать без нужды.
     fw_apps: Vec<String>,
-    /// Отпечаток входов/выходов: изменился — нужен перезапуск, иначе хватает замены правил.
-    structure: String,
+    /// Временная защита, которая стоит сейчас (`firewall::guard_for`), и под какие пути программ.
+    guard: (firewall::Guard, Vec<String>),
+    /// Маршруты сайтов в адаптер перехвата, которые стоят сейчас (`Settings::routes_only`).
+    routes: std::collections::BTreeSet<(std::net::IpAddr, u8)>,
+    /// Конфиг, который сейчас работает в Xray (после запуска или последнего применения на лету). Изменения
+    /// применяются разницей (`Core::apply_live`); перезапуск — только если поменялись перехват или DNS.
+    live: Option<serde_json::Value>,
     settings_path: PathBuf,
 }
 
@@ -78,7 +89,12 @@ impl App {
             failure: None,
             last_recover: None,
             fw_apps: Vec::new(),
-            structure: String::new(),
+            guard: Default::default(),
+            routes: Default::default(),
+            live: None,
+            dns: None,
+            dns_plan: Default::default(),
+            on_site: None,
             settings_path,
         };
         // Режим при запуске.
@@ -88,7 +104,7 @@ impl App {
         app.s.enabled = match app.s.start.on_start {
             OnStart::Enable => true,
             OnStart::Wait => false,
-        };
+        } || std::env::args().any(|a| a == "--enable");
         app
     }
 
@@ -119,12 +135,88 @@ impl App {
 
     /// IPv6 в системе (чтение реестра, без запуска процессов).
     pub fn detect_caps(&mut self) {
-        self.caps.ipv6 = winsys::ipv6_enabled();
+        // IPv6 у перехвата — только если он реально есть (а не просто включён в Windows): иначе программы пойдут по
+        // IPv6, которого у провайдера нет, — и не откроется ничего.
+        self.caps.ipv6 = winsys::ipv6_enabled() && winsys::ipv6_internet();
     }
 
-    fn fingerprint(&self) -> String {
-        let busy: Vec<u16> = self.busy.keys().copied().collect();
-        format!("{}|{}", serde_json::Value::Array(xrayconf::inbounds(&self.s, self.caps, &busy)), serde_json::Value::Array(xrayconf::outbounds(&self.s)))
+    /// DNS Shuntway: нужен — запустить (если ещё нет), выдать входы к выходам, обновить план; не нужен — остановить.
+    fn prepare_dns(&mut self) -> Result<(), String> {
+        if cfg!(test) || !self.s.needs_dns() {
+            self.dns = None;
+            self.s.dns_port = 0;
+            self.s.dns_up.clear();
+            return Ok(());
+        }
+        if self.dns.is_none() {
+            let on: crate::dns::OnSite = match &self.on_site {
+                Some(f) => f.clone(),
+                None => std::sync::Arc::new(|_: &str, _: Vec<std::net::IpAddr>| {}),
+            };
+            self.dns = Some(crate::dns::start(self.dns_plan.clone(), on)?);
+        }
+        self.s.dns_port = self.dns.as_ref().map(|d| d.port).unwrap_or(0);
+        let exits = self.s.dns_exits();
+        self.s.dns_up.retain(|id, _| exits.contains(id));
+        for id in exits {
+            if let std::collections::btree_map::Entry::Vacant(e) = self.s.dns_up.entry(id) {
+                let port = std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).map_err(|e| e.to_string())?;
+                e.insert(port);
+            }
+        }
+        let s = &self.s;
+        let route = |tag: String| -> crate::dns::Route {
+            match (s.proxy(&tag), s.dns_up.get(&tag)) {
+                (Some(p), Some(port)) => crate::dns::Route::Exit { id: tag.clone(), port: *port, ipv6: p.check.as_ref().and_then(|c| c.ipv6).unwrap_or(false) },
+                _ => crate::dns::Route::Direct,
+            }
+        };
+        let sites = if s.mode.uses_rules() { s.sites.iter().map(|x| (x.domain.to_ascii_lowercase(), route(s.out_tag(&x.target)))).collect() } else { Vec::new() };
+        let plan = crate::dns::Plan {
+            sites,
+            default: Some(if s.mode.uses_vpn() { route(s.vpn_tag()) } else { crate::dns::Route::Direct }),
+            servers: winsys::dns_servers(),
+            block_bypass: s.block_dns_bypass,
+        };
+        if let Ok(mut p) = self.dns_plan.write() {
+            *p = plan;
+        }
+        Ok(())
+    }
+
+    /// Адреса сайта из ответа DNS Shuntway (вызывается из потока DNS до ответа программе): новые — в правило на лету
+    /// (≈80 мс), без проверки `run -test` и без записи настроек (адреса — только время работы).
+    pub fn add_site_ips(&mut self, domain: &str, ips: Vec<std::net::IpAddr>) {
+        let set = self.s.site_ips.entry(domain.to_ascii_lowercase()).or_default();
+        let before = set.len();
+        set.extend(ips.iter().map(|i| i.to_string()));
+        // Не разрастаться: у CDN адреса меняются — держим последние 256 на домен.
+        while set.len() > 256 {
+            let first = set.iter().next().cloned().unwrap();
+            set.remove(&first);
+        }
+        if set.len() != before {
+            if let Err(e) = self.apply_now(false) {
+                self.log.push(tf!("site addresses not applied: {e}", "адреса сайта не применились: {e}"));
+            }
+            self.sync_routes();
+        }
+    }
+
+    /// Конфиг без того, что меняется на лету (порты, выходы, правила): совпал у работающего и нового — хватает
+    /// применения разницы, иначе (перехват, DNS, служебный порт) — перезапуск.
+    fn fixed_part(c: &serde_json::Value) -> serde_json::Value {
+        let mut c = c.clone();
+        if let Some(ins) = c.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+            ins.retain(|i| !i["tag"].as_str().is_some_and(|t| t.starts_with("port-") || t.starts_with("dns-up-") || t.starts_with("launch-")));
+        }
+        if let Some(o) = c.as_object_mut() {
+            o.remove("outbounds");
+        }
+        if let Some(r) = c.get_mut("routing").and_then(|v| v.as_object_mut()) {
+            r.remove("rules");
+        }
+        c
     }
 
     fn busy_list(&self) -> Vec<u16> {
@@ -140,7 +232,11 @@ impl App {
     /// Итог запомнен в `failure`: «Включено», а Xray не работает — ошибка (кнопка остаётся «Включено»,
     /// повторное нажатие запускает снова).
     fn restart(&mut self, precheck: bool) -> Result<(), String> {
+        // Адаптер перехвата создаётся заново — прежних маршрутов на нём нет.
+        self.routes.clear();
         let r = self.restart_inner(precheck);
+        let r = r.and(self.sync_guard());
+        self.sync_routes();
         self.failure = if self.s.enabled && !cfg!(test) && !self.core.running() {
             Some(r.as_ref().err().cloned().unwrap_or_else(|| t!("Xray is not running", "Xray не запущен").into()))
         } else {
@@ -153,6 +249,7 @@ impl App {
         if !self.s.enabled {
             self.core.stop();
             self.busy.clear();
+            self.dns = None;
             return Ok(());
         }
         if cfg!(test) {
@@ -167,7 +264,7 @@ impl App {
             // Не вышло — не запускаем: новый Xray остался бы без сети при зелёном «Включено».
             let apps = self.firewall_apps(&exe);
             if apps != self.fw_apps {
-                firewall::enable(&apps).map_err(|e| tf!("leak protection: failed to allow Xray — {e}", "защита от утечек: разрешение для Xray не поставилось — {e}"))?;
+                firewall::enable(&apps).map_err(|e| tf!("permanent protection: failed to allow Xray — {e}", "постоянная защита: разрешение для Xray не поставилось — {e}"))?;
                 self.fw_apps = apps;
             }
         }
@@ -182,6 +279,12 @@ impl App {
             if let Some(owner) = crate::check::port_busy(&p.listen, p.port) {
                 self.log.push(tf!("port {} not opened: in use — {owner}", "порт {} не открыт: занят — {owner}", p.port));
                 self.busy.insert(p.port, owner);
+            }
+        }
+        for (p, n) in self.s.launch_ports().map(|(p, n)| (p.name.clone(), n)).collect::<Vec<_>>() {
+            if let Some(owner) = crate::check::port_busy("127.0.0.1", n) {
+                self.log.push(tf!("port {n} of \"{p}\" not opened: in use — {owner}", "порт {n} программы «{p}» не открыт: занят — {owner}"));
+                self.busy.insert(n, owner);
             }
         }
         if crate::check::port_busy("127.0.0.1", self.s.api_port).is_some() {
@@ -199,8 +302,12 @@ impl App {
             }
         }
         let busy = self.busy_list();
+        self.live = None;
+        // Сеть могла смениться (другой Wi-Fi, кабель, пробуждение) — IPv6 и DNS-серверы смотрим перед каждым запуском.
+        self.detect_caps();
+        self.prepare_dns()?;
         self.core.start(&exe, &self.s, self.caps, &busy)?;
-        self.structure = self.fingerprint();
+        self.live = Some(xrayconf::full_config(&self.s, self.caps, &busy));
         Ok(())
     }
 
@@ -212,7 +319,10 @@ impl App {
             return None;
         }
         self.core.forget();
+        self.routes.clear();
         self.log.push(tf!("Xray stopped unexpectedly: {reason}", "Xray остановился сам: {reason}"));
+        // Блок DNS без перехвата оставил бы без DNS всё; полная защита остаётся — для этого она и есть.
+        let _ = self.sync_guard();
         if !self.s.enabled {
             return None;
         }
@@ -248,20 +358,46 @@ impl App {
         // Не сохранилось — всё равно применяем: иначе окно показало бы одно, а Xray делал другое.
         let saved = self.save().map_err(|e| tf!("failed to save settings: {e}", "настройки не сохранились: {e}"));
         let r = self.apply_now(precheck);
-        r.and(saved)
+        // Режим или сайты могли смениться на лету, без перезапуска, — временная защита и маршруты под новое состояние.
+        let g = self.sync_guard();
+        self.sync_routes();
+        r.and(g).and(saved)
     }
 
     fn apply_now(&mut self, precheck: bool) -> Result<(), String> {
         if !self.s.enabled {
             self.core.stop();
             self.failure = None;
+            self.dns = None;
             return Ok(());
         }
-        if !self.core.running() || self.fingerprint() != self.structure {
+        self.prepare_dns()?;
+        let Some(cur) = self.live.clone().filter(|_| self.core.running()) else {
+            return self.restart(precheck);
+        };
+        // Новые порты: занятость проверяется до открытия (на лету занятый порт Xray просто не откроет).
+        let open: Vec<String> = cur["inbounds"].as_array().into_iter().flatten().filter_map(|i| i["tag"].as_str().map(String::from)).collect();
+        self.busy.retain(|n, _| self.s.port(*n).is_some());
+        for p in self.s.ports.clone() {
+            if !open.contains(&xrayconf::port_tag(&p)) && !self.busy.contains_key(&p.port) {
+                if let Some(owner) = crate::check::port_busy(&p.listen, p.port) {
+                    self.log.push(tf!("port {} not opened: in use — {owner}", "порт {} не открыт: занят — {owner}", p.port));
+                    self.busy.insert(p.port, owner);
+                }
+            }
+        }
+        let next = xrayconf::full_config(&self.s, self.caps, &self.busy_list());
+        if next == cur {
+            return Ok(());
+        }
+        if Self::fixed_part(&next) != Self::fixed_part(&cur) {
             return self.restart(precheck);
         }
-        match self.core.apply_rules(&self.s, &self.busy_list()) {
-            Ok(()) => Ok(()),
+        match self.core.apply_live(self.s.api_port, &cur, &next) {
+            Ok(()) => {
+                self.live = Some(next);
+                Ok(())
+            }
             Err(e) => {
                 self.log.push(tf!("{e} — restarting", "{e} — перезапуск"));
                 self.restart(precheck)
@@ -287,8 +423,11 @@ impl App {
         if next.enabled && !cfg!(test) {
             self.ensure_core()?;
         }
-        // Проверяем и при «Выключено», если Xray есть: непроверенное не сохраняется.
-        let checked = self.exe().is_some();
+        // Проверяем и при «Выключено», если Xray есть: непроверенное не сохраняется. Для Xray ничего не меняется
+        // (настройки «Авто» нигде не выбранной группы, названия и т. п.) — проверять нечего.
+        let busy = self.busy_list();
+        let same = xrayconf::full_config(&next, self.caps, &busy) == xrayconf::full_config(&self.s, self.caps, &busy);
+        let checked = self.exe().is_some() && !same;
         if checked {
             self.check(&next)?;
         }
@@ -309,12 +448,14 @@ impl App {
             self.core.stop();
             self.busy.clear();
             self.failure = None;
+            self.routes.clear();
+            let _ = self.sync_guard();
             self.log.push(t!("turned off by user", "выключено пользователем"));
             self.save().map_err(|e| tf!("Off, but failed to save settings: {e}", "Выключено, но настройки не сохранились: {e}"))?;
             Ok(if self.s.firewall {
                 t!(
-                    "Off. Leak protection is on — no internet (disable: Settings → General)",
-                    "Выключено. Защита от утечек включена — интернета нет (снять: Настройки → Общие)",
+                    "Off. Permanent protection is on — no internet (disable: Settings → General)",
+                    "Выключено. Постоянная защита включена — интернета нет (снять: Настройки → Общие)",
                 )
                 .into()
             } else {
@@ -349,6 +490,34 @@ impl App {
         Ok(tf!("On · VPN exit: {name}", "Включено · выход VPN: {name}"))
     }
 
+    /// Кнопка «Переключить»: выбранный режим и/или выделенный сервер (или «Авто») — одним применением, Xray не
+    /// дёргается дважды. Режим с выходом VPN без выхода — ошибка, как у `set_mode`.
+    pub fn switch(&mut self, mode: Option<Mode>, vpn: Option<String>) -> Result<String, String> {
+        let mut next = self.s.clone();
+        let mut parts = Vec::new();
+        if let Some(id) = &vpn {
+            let name = self.proxy_label(id).ok_or(t!("proxy not found", "прокси не найден"))?;
+            next.vpn = Some(id.clone());
+            parts.push(tf!("VPN exit: {name}", "выход VPN: {name}"));
+        }
+        if let Some(m) = mode {
+            next.mode = m;
+            if m.uses_vpn() && next.vpn_tag() == BLOCK {
+                return Err(t!(
+                    "Select a VPN exit first: right-click a proxy → \"Enable\"",
+                    "Сначала выберите выход VPN: правый клик по прокси → «Включить»",
+                )
+                .into());
+            }
+            parts.insert(0, tf!("mode: {}", "режим: {}", m.title()));
+        }
+        next.enabled = true;
+        self.commit(next)?;
+        let msg = parts.join(" · ");
+        self.log.push(msg.clone());
+        Ok(tf!("Switched · {msg}", "Переключено · {msg}"))
+    }
+
     // ── Группы
 
     pub fn add_group(&mut self, name: &str) -> Result<String, String> {
@@ -357,7 +526,7 @@ impl App {
             return Err(t!("enter group name", "укажите название группы").into());
         }
         let id = self.s.new_id(&format!("g-{}", latin(name)));
-        self.s.groups.push(Group { id: id.clone(), name: name.into(), proxies: vec![] });
+        self.s.groups.push(Group { id: id.clone(), name: name.into(), ..Default::default() });
         self.save()?;
         Ok(id)
     }
@@ -377,6 +546,12 @@ impl App {
         let mut next = self.s.clone();
         let Some(i) = next.groups.iter().position(|g| g.id == id) else { return Ok(String::new()) };
         let g = next.groups.remove(i);
+        // Группа подписки вернулась бы при следующем обновлении — её раздел больше не берём.
+        if let Some(sub) = next.subs.iter_mut().find(|x| x.id == g.sub) {
+            if !sub.off.contains(&g.section) {
+                sub.off.push(g.section.clone());
+            }
+        }
         self.commit(next)?;
         for p in &g.proxies {
             self.check_errors.remove(&p.id);
@@ -384,10 +559,145 @@ impl App {
         Ok(tf!("Group \"{}\" deleted ({} proxies)", "Группа «{}» удалена ({} прокси)", g.name, g.proxies.len()))
     }
 
+    // ── Подписки (скачивание — `subscription::fetch` в фоне, здесь — только результат)
+
+    /// Новая подписка из окна: сначала скачать (`subscription::fetch`), удалось — сюда. Не удалось — подписка не
+    /// создаётся (ошибка остаётся в окне добавления).
+    pub fn add_subscription(&mut self, mut sub: Subscription, f: &Fetched, now: u64) -> Result<String, String> {
+        if self.s.subs.iter().any(|x| x.url.trim() == sub.url.trim()) {
+            return Err(t!("this subscription is already added", "эта подписка уже добавлена").into());
+        }
+        let mut next = self.s.clone();
+        sub.id = (1..).map(|n| format!("sub{n}")).find(|id| !next.subs.iter().any(|x| &x.id == id)).unwrap();
+        sub.updated = now;
+        sub.tried = now;
+        sub.error.clear();
+        let id = sub.id.clone();
+        next.subs.push(sub);
+        let m = subscription::merge(&mut next, &id, f);
+        self.commit(next)?;
+        Ok(self.sub_message(&id, &m, f.skipped))
+    }
+
+    /// Подписка по id (копия — для скачивания в фоне).
+    pub fn subscription(&self, id: &str) -> Option<Subscription> {
+        self.s.subs.iter().find(|x| x.id == id).cloned()
+    }
+
+    /// Итог обновления подписки. Ошибка — серверы остаются прежними, у подписки запоминается причина.
+    pub fn apply_fetched(&mut self, id: &str, r: Result<Fetched, String>, now: u64) -> Result<String, String> {
+        if !self.s.subs.iter().any(|x| x.id == id) {
+            return Ok(String::new());
+        }
+        let f = match r {
+            Ok(f) => f,
+            Err(e) => {
+                let sub = self.s.subs.iter_mut().find(|x| x.id == id).unwrap();
+                sub.tried = now;
+                sub.error = e.clone();
+                let title = sub_title(sub);
+                // Файл настроек не переписываем: ошибка и время попытки — в памяти (на диск — со следующей записью).
+                return Err(tf!("Subscription \"{title}\": {e}", "Подписка «{title}»: {e}"));
+            }
+        };
+        let mut next = self.s.clone();
+        let m = subscription::merge(&mut next, id, &f);
+        let sub = next.subs.iter_mut().find(|x| x.id == id).unwrap();
+        sub.tried = now;
+        sub.updated = now;
+        sub.error.clear();
+        // Серверы не поменялись — ни Xray, ни файл настроек не трогаем: время обновления, срок и трафик — в памяти
+        // (на диск уйдут со следующей записью настроек). Раз в час переписывать 200 КБ ради времени — незачем.
+        let same = next.groups == self.s.groups && next.subs.iter().find(|x| x.id == id).map(|x| (&x.sections, &x.layout, &x.off)) == self.s.subs.iter().find(|x| x.id == id).map(|x| (&x.sections, &x.layout, &x.off));
+        if same {
+            self.s = next;
+        } else {
+            self.commit(next)?;
+        }
+        Ok(self.sub_message(id, &m, f.skipped))
+    }
+
+    fn sub_message(&self, id: &str, m: &subscription::Merged, skipped: usize) -> String {
+        let title = self.s.subs.iter().find(|x| x.id == id).map(sub_title).unwrap_or_default();
+        let groups = self.s.groups.iter().filter(|g| g.sub == id).count();
+        let mut msg = tf!(
+            "Subscription \"{title}\": groups {groups}, servers {}, new {}, changed {}",
+            "Подписка «{title}»: групп {groups}, серверов {}, новых {}, изменилось {}",
+            m.servers, m.added, m.changed
+        );
+        if m.gone > 0 {
+            msg += &tf!("; gone but in use: {}", "; пропали, но выбраны в правилах: {}", m.gone);
+        }
+        if skipped > 0 {
+            msg += &tf!("; not supported: {skipped}", "; не поддерживаются: {skipped}");
+        }
+        msg
+    }
+
+    /// Настройки подписки из окна. Сменились ссылка, ID устройства, «кем представляться» или разделы — окно
+    /// сразу обновляет подписку (`subscription::fetch` → `apply_fetched`).
+    /// Возвращает, нужно ли скачать подписку заново: поменялись ссылка, ID устройства или «кем представляться»
+    /// (интервал, «через порт» и галочки разделов скачивания не требуют — снятая галочка убирает раздел сразу).
+    pub fn set_subscription(&mut self, sub: Subscription) -> Result<bool, String> {
+        let url = sub.url.trim().to_string();
+        if url.is_empty() {
+            return Err(t!("enter the subscription link", "укажите ссылку подписки").into());
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(t!("the link must start with https://", "ссылка должна начинаться с https://").into());
+        }
+        if self.s.subs.iter().any(|x| x.id != sub.id && x.url.trim() == url) {
+            return Err(t!("this subscription is already added", "эта подписка уже добавлена").into());
+        }
+        let cur = self.s.subs.iter_mut().find(|x| x.id == sub.id).ok_or(t!("subscription not found", "подписка не найдена"))?;
+        let refetch = cur.url.trim() != url || cur.hwid.trim() != sub.hwid.trim() || cur.client != sub.client || cur.user_agent.trim() != sub.user_agent.trim();
+        cur.url = url;
+        cur.client = sub.client;
+        cur.user_agent = sub.user_agent.trim().to_string();
+        cur.hwid = sub.hwid.trim().to_string();
+        cur.every = sub.every;
+        cur.via_port = sub.via_port;
+        cur.off = sub.off;
+        self.save()?;
+        Ok(refetch)
+    }
+
+    /// Удалить подписку со всеми её группами. Что шло через её серверы — в блок (не тихо напрямую).
+    pub fn remove_subscription(&mut self, id: &str) -> Result<String, String> {
+        let mut next = self.s.clone();
+        let Some(i) = next.subs.iter().position(|x| x.id == id) else { return Ok(String::new()) };
+        let sub = next.subs.remove(i);
+        let gone: Vec<Group> = next.groups.iter().filter(|g| g.sub == id).cloned().collect();
+        next.groups.retain(|g| g.sub != id);
+        self.commit(next)?;
+        for p in gone.iter().flat_map(|g| g.proxies.iter()) {
+            self.check_errors.remove(&p.id);
+        }
+        Ok(tf!("Subscription \"{}\" deleted", "Подписка «{}» удалена", sub_title(&sub)))
+    }
+
+    /// Подписки, которым пора обновиться, и когда следующая (unix-время) — для одного таймера в окне.
+    pub fn subs_due(&self, now: u64) -> (Vec<String>, Option<u64>) {
+        let mut due = Vec::new();
+        let mut next: Option<u64> = None;
+        for x in &self.s.subs {
+            let Some(t) = x.due() else { continue };
+            if t <= now {
+                due.push(x.id.clone());
+            } else {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        }
+        (due, next)
+    }
+
     // ── Прокси
 
     /// Подпись прокси: своё название или адрес.
     pub fn proxy_label(&self, id: &str) -> Option<String> {
+        if self.s.auto_group(id).is_some() {
+            return Some(t!("Auto — best server", "Авто — лучший сервер").into());
+        }
         self.s.proxy(id).map(|p| if p.name.is_empty() { p.kind.endpoint() } else { p.name.clone() })
     }
 
@@ -447,7 +757,7 @@ impl App {
                 let new_pass = server(&kind).map(|s| s.pass.clone()).unwrap_or_default();
                 let old = match &mut p.kind {
                     ProxyKind::Http(s) | ProxyKind::Socks(s) => s,
-                    ProxyKind::Vless(_) => continue,
+                    ProxyKind::Vless(_) | ProxyKind::Xray(_) => continue,
                 };
                 if old.pass != new_pass && !touched.contains(&p.id) {
                     old.pass = new_pass;
@@ -459,7 +769,7 @@ impl App {
             }
             let id = next.new_id(&kind.endpoint());
             touched.push(id.clone());
-            next.groups.iter_mut().find(|g| g.id == group_id).unwrap().proxies.push(Proxy { id, name, kind, check: None });
+            next.groups.iter_mut().find(|g| g.id == group_id).unwrap().proxies.push(Proxy { id, name, kind, check: None, gone: false });
             added += 1;
         }
         if added == 0 && updated == 0 {
@@ -487,7 +797,7 @@ impl App {
         }
         let id = next.new_id(&kind.endpoint());
         let label = if name.trim().is_empty() { kind.endpoint() } else { name.trim().to_string() };
-        next.groups.iter_mut().find(|g| g.id == group_id).unwrap().proxies.push(Proxy { id, name: name.trim().to_string(), kind, check: None });
+        next.groups.iter_mut().find(|g| g.id == group_id).unwrap().proxies.push(Proxy { id, name: name.trim().to_string(), kind, check: None, gone: false });
         self.commit(next)?;
         self.log.push(tf!("proxy added: {label}", "добавлен прокси: {label}"));
         Ok(tf!("Proxy added: {label}", "Добавлен прокси: {label}"))
@@ -543,7 +853,7 @@ impl App {
 
     /// «Заменить везде на…»: (порты, программы, сайты, VPN) — что изменится, и сама замена.
     pub fn replace_everywhere(&mut self, from: &str, to: &str) -> Result<String, String> {
-        if self.s.proxy(to).is_none() {
+        if self.s.proxy(to).is_none() && self.s.auto_group(to).is_none() {
             return Err(t!("new proxy not found", "новый прокси не найден").into());
         }
         let (a, b, c, vpn) = self.s.usage(from);
@@ -563,9 +873,240 @@ impl App {
                 self.check_errors.remove(id);
             }
         }
-        if let Some(p) = self.s.proxy_mut(id) {
+        // Тот же сервер (настройки целиком) в других группах и разделах — тот же результат. Один проход; сначала
+        // дешёвое сравнение адреса, целиком — только у совпавших.
+        let Some(kind) = self.s.proxy(id).map(|p| p.kind.clone()) else { return };
+        let ep = kind.endpoint();
+        let err = self.check_errors.get(id).cloned();
+        let mut copies = Vec::new();
+        for p in self.s.groups.iter_mut().flat_map(|g| g.proxies.iter_mut()).filter(|p| p.kind.endpoint() == ep && p.kind == kind) {
+            // Лёгкая проверка не знает адреса выхода и страны — оставляем от прошлой полной.
+            let mut c = match (&p.check, c.light && c.ok) {
+                (Some(old), true) => Check { exit_ip: old.exit_ip.clone(), country: old.country.clone(), colo: old.colo.clone(), ..c.clone() },
+                _ => c.clone(),
+            };
+            if c.ipv6.is_none() {
+                c.ipv6 = p.check.as_ref().and_then(|o| o.ipv6);
+            }
             p.check = Some(c);
+            copies.push(p.id.clone());
         }
+        for x in copies {
+            match &err {
+                Some(e) => self.check_errors.insert(x, e.clone()),
+                None => self.check_errors.remove(&x),
+            };
+        }
+    }
+
+    // ── Автовыбор («Авто» группы — один её сервер, который выбирает Shuntway по проверкам)
+
+    /// Настройки автовыбора группы из окна. Выключить, пока «Авто» где-то выбран, нельзя — сначала другой выход
+    /// (иначе трафик молча ушёл бы в блок).
+    pub fn set_group_auto(&mut self, gid: &str, on: bool, a: AutoSettings) -> Result<String, String> {
+        let auto = subscription::auto_id(gid);
+        let (ports, programs, sites, vpn) = self.s.usage(&auto);
+        if !on && (ports + programs + sites > 0 || vpn) {
+            let vpn_str = if vpn { t!(", VPN exit", ", выход VPN") } else { "" };
+            return Err(tf!(
+                "\"Auto\" is selected: ports {ports}, apps {programs}, sites {sites}{vpn_str} — choose another exit there first",
+                "«Авто» выбран: портов {ports}, программ {programs}, сайтов {sites}{vpn_str} — сначала выберите там другой выход"
+            ));
+        }
+        let mut next = self.s.clone();
+        let g = next.groups.iter_mut().find(|g| g.id == gid).ok_or(t!("group not found", "группа не найдена"))?;
+        g.auto = on;
+        g.autosel = AutoSettings { pick: g.autosel.pick.clone(), checked: g.autosel.checked, ..a };
+        // Выключили у родителя (заголовок подписки) — выключается и у разделов под ним; включение — только у самого.
+        let (done, skipped) = if on { (Vec::new(), Vec::new()) } else { auto_off(&mut next, &self.s.children(gid)) };
+        self.commit(next)?;
+        Ok(auto_off_message(&done, &skipped))
+    }
+
+    /// Автовыбор во всех разделах подписки: включить (с настройками по умолчанию, где был выключен) или выключить
+    /// (кроме разделов, чей «Авто» где-то выбран).
+    pub fn set_sub_auto(&mut self, sub_id: &str, on: bool) -> Result<String, String> {
+        let ids: Vec<String> = self.s.groups.iter().filter(|g| g.sub == sub_id).map(|g| g.id.clone()).collect();
+        let mut next = self.s.clone();
+        if on {
+            let mut n = 0;
+            for g in next.groups.iter_mut().filter(|g| g.sub == sub_id && !g.auto) {
+                g.auto = true;
+                if g.autosel.every == 0 && g.autosel.is_default() {
+                    g.autosel = AutoSettings::on();
+                }
+                n += 1;
+            }
+            self.commit(next)?;
+            return Ok(tf!("Auto exit on in sections: {n}", "Выход «Авто» включён в разделах: {n}"));
+        }
+        let (done, skipped) = auto_off(&mut next, &ids);
+        self.commit(next)?;
+        Ok(auto_off_message(&done, &skipped))
+    }
+
+    /// «Закрепить для «Авто»»: «Авто» группы встаёт на этот сервер и уходит с него, только если тот перестанет
+    /// отвечать (или — с «и на более быстрый» — найдётся заметно быстрее при следующей проверке).
+    pub fn pin_auto(&mut self, proxy_id: &str) -> Result<String, String> {
+        let g = self.s.group_of(proxy_id).ok_or(t!("proxy not found", "прокси не найден"))?;
+        if !g.auto {
+            return Err(t!("Auto exit is off in this group", "у этой группы выключен выход «Авто»").into());
+        }
+        if g.proxies.iter().any(|p| p.id == proxy_id && p.gone) {
+            return Err(t!("this server is gone from the subscription", "этого сервера больше нет в подписке").into());
+        }
+        let gid = g.id.clone();
+        let mut next = self.s.clone();
+        next.groups.iter_mut().find(|g| g.id == gid).unwrap().autosel.pick = proxy_id.to_string();
+        self.commit(next)?;
+        let label = self.proxy_label(proxy_id).unwrap_or_default();
+        Ok(tf!("\"Auto\" pinned to {label}", "«Авто» закреплён на {label}"))
+    }
+
+    /// Группа «Назначенные»: серверы (и «Авто»), которые где-то выбраны, и где именно — «порт 8120», «Telegram»,
+    /// «сайт github.com», «VPN»; у сервера, выбранного сейчас «Авто», — «Авто «группа»». Порядок — как в группах.
+    pub fn assigned(&self) -> Vec<(String, Vec<String>)> {
+        let mut uses: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let add = |uses: &mut BTreeMap<String, Vec<String>>, id: &str, place: String| uses.entry(id.to_string()).or_default().push(place);
+        let target = |t: &Target| match t {
+            Target::Proxy(id) => Some(id.clone()),
+            Target::Port(n) => match self.s.port(*n).map(|p| &p.target) {
+                Some(Target::Proxy(id)) => Some(id.clone()),
+                _ => None,
+            },
+            Target::Direct => None,
+        };
+        for p in &self.s.ports {
+            if let Some(id) = target(&p.target) {
+                add(&mut uses, &id, tf!("port {}", "порт {}", p.port));
+            }
+        }
+        for p in &self.s.programs {
+            if let Some(id) = target(&p.target) {
+                add(&mut uses, &id, p.name.clone());
+            }
+        }
+        for x in &self.s.sites {
+            if let Some(id) = target(&x.target) {
+                add(&mut uses, &id, tf!("site {}", "сайт {}", x.domain));
+            }
+        }
+        if let Some(id) = &self.s.vpn {
+            add(&mut uses, id, "VPN".into());
+        }
+        // «Авто», который где-то выбран: его текущий сервер — тоже назначен.
+        let autos: Vec<(String, String)> = uses
+            .keys()
+            .filter_map(|id| self.s.auto_group(id).and_then(|g| g.auto_pick().map(|p| (p.id.clone(), g.name.clone()))))
+            .collect();
+        for (pick, group) in autos {
+            uses.entry(pick).or_default().push(tf!("Auto \"{group}\"", "Авто «{group}»"));
+        }
+        let mut out = Vec::new();
+        for g in &self.s.groups {
+            let auto = subscription::auto_id(&g.id);
+            if let Some(w) = uses.remove(&auto) {
+                out.push((auto, w));
+            }
+            for p in &g.proxies {
+                if let Some(w) = uses.remove(&p.id) {
+                    out.push((p.id.clone(), w));
+                }
+            }
+        }
+        out
+    }
+
+    /// «Не давать программам обходить DNS Shuntway» (окно «Сайты»).
+    pub fn set_block_dns_bypass(&mut self, on: bool) -> Result<String, String> {
+        let mut next = self.s.clone();
+        next.block_dns_bypass = on;
+        self.commit(next)?;
+        Ok(String::new())
+    }
+
+    /// Вид окна (свёрнутые пункты, ширина списка групп) — только сохранить.
+    pub fn set_view(&mut self, v: View) -> Result<(), String> {
+        self.s.view = v;
+        self.save()
+    }
+
+    /// Группы с выбранным где-то «Авто», которым пора на проверку, и когда следующая (unix-время) — для одного
+    /// таймера в окне. «Авто» нигде не выбран или «не проверять» — группы здесь нет.
+    pub fn autos_due(&self, now: u64) -> (Vec<String>, Option<u64>) {
+        let mut due = Vec::new();
+        let mut next: Option<u64> = None;
+        for g in self.s.used_autos() {
+            if g.autosel.every == 0 {
+                continue;
+            }
+            let t = g.autosel.checked + g.autosel.every as u64 * 60;
+            if t <= now {
+                due.push(g.id.clone());
+            } else {
+                next = Some(next.map_or(t, |n| n.min(t)));
+            }
+        }
+        (due, next)
+    }
+
+    /// «Авто» группы выбран, а группу ещё ни разу не проверяли — выбирать не из чего: окно сразу запускает проверку.
+    pub fn auto_needs_check(&self, gid: &str) -> bool {
+        self.s.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.auto && g.proxies.iter().filter(|p| !p.gone).all(|p| p.check.is_none()))
+    }
+
+    /// Группы подписки, где «Авто» где-то выбран: после обновления подписки окно их проверяет (серверы могли смениться).
+    pub fn sub_autos_in_use(&self, sub_id: &str) -> Vec<String> {
+        self.s.used_autos().into_iter().filter(|g| g.sub == sub_id).map(|g| g.id.clone()).collect()
+    }
+
+    /// Проверка группы закончилась (результаты уже записаны `set_check`): запомнить время и при нужде переключить
+    /// «Авто». Текущий не отвечает — на лучший из отвечающих; «и на более быстрый» — ещё и когда другой заметно
+    /// быстрее (на 30 % и не меньше чем на 50 мс), чтобы выход не прыгал между почти равными. Переключение — заменой
+    /// правил, без перезапуска Xray. Возвращает сообщение о переключении.
+    pub fn auto_checked(&mut self, gid: &str, now: u64) -> Result<Option<String>, String> {
+        let Some(g) = self.s.groups.iter().find(|g| g.id == gid) else { return Ok(None) };
+        let alive = |p: &&Proxy| !p.gone && p.check.as_ref().is_some_and(|c| c.ok);
+        let ms = |p: &Proxy| p.check.as_ref().map(|c| c.ms).unwrap_or(u32::MAX);
+        let best = g.proxies.iter().filter(alive).min_by_key(|p| ms(p)).map(|p| p.id.clone());
+        let cur = g.proxies.iter().find(|p| p.id == g.autosel.pick && !p.gone);
+        let switch_to = match (cur, &best) {
+            (_, None) => None,
+            (None, Some(b)) => Some(b.clone()),
+            (Some(c), Some(b)) if !c.check.as_ref().is_some_and(|x| x.ok) => Some(b.clone()),
+            (Some(c), Some(b)) if g.autosel.faster && b != &c.id => {
+                let (cm, bm) = (ms(c), ms(self.s.proxy(b).unwrap()));
+                (bm as u64 * 10 <= cm as u64 * 7 && cm.saturating_sub(bm) >= 50).then(|| b.clone())
+            }
+            _ => None,
+        };
+        let name = g.name.clone();
+        let used = self.s.used_autos().iter().any(|x| x.id == gid);
+        let mut next = self.s.clone();
+        let ng = next.groups.iter_mut().find(|g| g.id == gid).unwrap();
+        ng.autosel.checked = now;
+        let Some(to) = switch_to.filter(|to| *to != ng.autosel.pick) else {
+            self.s = next;
+            self.save()?;
+            return Ok(None);
+        };
+        let first = ng.autosel.pick.is_empty();
+        ng.autosel.pick = to.clone();
+        // «Авто» нигде не выбран — только запомнить; выбран — правила на лету (выходы те же, Xray не перезапускается).
+        if used {
+            self.commit(next)?;
+        } else {
+            self.s = next;
+            self.save()?;
+        }
+        if first || !used {
+            return Ok(None);
+        }
+        let label = self.proxy_label(&to).unwrap_or_default();
+        let ms = self.s.proxy(&to).and_then(|p| p.check.as_ref()).map(|c| c.ms).unwrap_or(0);
+        let msg = tf!("Auto \"{name}\": switched to {label} ({ms} ms)", "Авто «{name}»: переключено на {label} ({ms} мс)");
+        self.log.push(msg.clone());
+        Ok(Some(msg))
     }
 
     /// Строка для «Копировать»: есть порт — `127.0.0.1:порт`, нет — прокси целиком с логином и паролем.
@@ -658,21 +1199,72 @@ impl App {
             return Err(t!("nothing selected to capture", "не выбрано, что ловить").into());
         }
         let mut next = self.s.clone();
-        let p = normalize_program(p);
+        let mut p = normalize_program(p);
         let name = p.name.clone();
         self.unique_program_name(&name, None)?;
-        next.programs.push(p);
+        give_launch_port(&next, &mut p, None);
+        next.programs.push(p.clone());
         self.commit(next)?;
-        Ok(tf!("{name} added", "{name} добавлена"))
+        let lnk = self.sync_shortcuts(None, Some(&p));
+        Ok(match lnk {
+            Ok(true) => tf!("{name} added, shortcut \"{name} Shuntway\" is on the desktop", "{name} добавлена, ярлык «{name} Shuntway» — на рабочем столе"),
+            Ok(false) => tf!("{name} added", "{name} добавлена"),
+            Err(e) => tf!("{name} added, but the shortcut was not created: {e}", "{name} добавлена, но ярлык не создан: {e}"),
+        })
     }
 
     pub fn update_program(&mut self, index: usize, p: Program) -> Result<(), String> {
         let mut next = self.s.clone();
-        let p = normalize_program(p);
+        let mut p = normalize_program(p);
         self.unique_program_name(&p.name, Some(index))?;
-        let slot = next.programs.get_mut(index).ok_or(t!("app not found", "программа не найдена"))?;
-        *slot = p;
-        self.commit(next)
+        let old = next.programs.get(index).cloned().ok_or(t!("app not found", "программа не найдена"))?;
+        give_launch_port(&next, &mut p, Some(index));
+        next.programs[index] = p.clone();
+        self.commit(next)?;
+        self.sync_shortcuts(Some(&old), Some(&p)).map(|_| ()).map_err(|e| tf!("saved, but the shortcut was not updated: {e}", "сохранено, но ярлык не обновился: {e}"))
+    }
+
+    /// Ярлыки программы с «Ярлыком с прокси»: на рабочем столе и (по галке) в меню «Пуск».
+    fn launch_lnks(p: &Program) -> Vec<PathBuf> {
+        let Some(l) = &p.launch else { return Vec::new() };
+        let file: String = p.name.chars().map(|c| if "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+        let file = format!("{} Shuntway.lnk", file.trim());
+        let mut v: Vec<PathBuf> = winsys::shell_folder(true).map(|d| d.join(&file)).into_iter().collect();
+        if l.start_menu {
+            v.extend(winsys::shell_folder(false).map(|d| d.join(&file)));
+        }
+        v
+    }
+
+    /// Привести ярлыки к новому виду программы: лишние (была с ярлыком, переименована, убрана галка «Пуск») —
+    /// удалить, нужные — создать заново (путь Shuntway и иконка могли смениться). Ok(true) — ярлык есть.
+    fn sync_shortcuts(&mut self, old: Option<&Program>, new: Option<&Program>) -> Result<bool, String> {
+        if cfg!(test) {
+            return Ok(new.is_some_and(|p| p.launch.is_some()));
+        }
+        let want = new.map(Self::launch_lnks).unwrap_or_default();
+        for f in old.map(Self::launch_lnks).unwrap_or_default() {
+            if !want.contains(&f) {
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+        let (Some(p), Some(l)) = (new, new.and_then(|p| p.launch.as_ref())) else { return Ok(false) };
+        let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        let desc = tf!("{} via Shuntway", "{} через Shuntway", p.name);
+        for f in &want {
+            winsys::create_shortcut(f, &me, &format!("--run \"{}\"", p.name), Path::new(&l.exe), &desc)?;
+        }
+        self.log.push(tf!("shortcut \"{} Shuntway\" created", "ярлык «{} Shuntway» создан", p.name));
+        Ok(!want.is_empty())
+    }
+
+    /// «Пересоздать ярлык» в меню программы (удалили ярлык, сменилась папка Shuntway).
+    pub fn recreate_shortcut(&mut self, index: usize) -> Result<String, String> {
+        let p = self.s.programs.get(index).cloned().ok_or(t!("app not found", "программа не найдена"))?;
+        match self.sync_shortcuts(None, Some(&p))? {
+            true => Ok(tf!("Shortcut \"{} Shuntway\" is on the desktop", "Ярлык «{} Shuntway» — на рабочем столе", p.name)),
+            false => Err(t!("this app is intercepted, it has no shortcut", "эта программа под перехватом, ярлыка у неё нет").into()),
+        }
     }
 
     /// Имя программы — её правило в Xray («program <имя>»): два одинаковых имени дали бы два одинаковых правила.
@@ -692,10 +1284,10 @@ impl App {
 
     pub fn remove_program(&mut self, index: usize) -> Result<(), String> {
         let mut next = self.s.clone();
-        if index < next.programs.len() {
-            next.programs.remove(index);
-        }
-        self.commit(next)
+        let old = (index < next.programs.len()).then(|| next.programs.remove(index));
+        self.commit(next)?;
+        let _ = self.sync_shortcuts(old.as_ref(), None);
+        Ok(())
     }
 
     // ── Сайты
@@ -744,7 +1336,83 @@ impl App {
         self.commit(next)
     }
 
-    // ── Защита от утечек (по кнопке)
+    /// Маршруты сайтов в адаптер перехвата под текущее состояние (`Settings::routes_only`): недостающие — поставить,
+    /// лишние — снять. Адаптер только что создан — подождать его (до 5 с). Не поставился маршрут — в журнал (сайт
+    /// пойдёт напрямую, как без Shuntway).
+    fn sync_routes(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let want = if self.s.enabled && self.s.routes_only() && self.core.running() { self.s.site_nets(self.caps.ipv6) } else { Default::default() };
+        if want == self.routes {
+            return;
+        }
+        let name = xrayconf::TUN_NAME;
+        if !want.is_empty() {
+            for _ in 0..50 {
+                if winsys::adapter_exists(name) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+        for (ip, bits) in self.routes.difference(&want).copied().collect::<Vec<_>>() {
+            let _ = winsys::route(name, ip, bits, false);
+            self.routes.remove(&(ip, bits));
+        }
+        let mut errors = Vec::new();
+        for (ip, bits) in want.difference(&self.routes).copied().collect::<Vec<_>>() {
+            match winsys::route(name, ip, bits, true) {
+                Ok(()) => {
+                    self.routes.insert((ip, bits));
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if let Some(e) = errors.first() {
+            self.log.push(tf!("site routes not set ({}): {e}", "маршруты сайтов не поставились ({}): {e}", errors.len()));
+        }
+    }
+
+    // ── Защита от утечек
+
+    /// Временная защита под текущее состояние (`firewall::guard_for`): стоит другая — заменить. Не поставилась
+    /// полная — ошибка для окна (режим «Всё…» без защиты); блок DNS — только в журнал (интернет работает).
+    fn sync_guard(&mut self) -> Result<(), String> {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let mut want = firewall::guard_for(&self.s, self.core.running());
+        // Только тестовый экземпляр (`--offscreen`): сравнение «с защитой / без» в живой проверке.
+        if std::env::var_os("SHUNTWAY_TEST_NO_GUARD").is_some() && std::env::args().any(|a| a == "--offscreen") {
+            want = firewall::Guard::Off;
+        }
+        let apps = if want == firewall::Guard::Off { Vec::new() } else { self.exe().map(|x| self.firewall_apps(&x)).unwrap_or_default() };
+        if (want, &apps) == (self.guard.0, &self.guard.1) {
+            return Ok(());
+        }
+        match firewall::set_temp(want, &apps) {
+            Ok(()) => {
+                if want != self.guard.0 {
+                    self.log.push(match want {
+                        firewall::Guard::Off => t!("temporary protection removed", "временная защита снята"),
+                        firewall::Guard::Dns => t!("temporary protection: DNS only via Shuntway", "временная защита: DNS только через Shuntway"),
+                        firewall::Guard::Full => t!("temporary protection: internet via Xray only", "временная защита: интернет только через Xray"),
+                    });
+                }
+                self.guard = (want, apps);
+                Ok(())
+            }
+            Err(e) => {
+                self.log.push(tf!("temporary protection not set: {e}", "временная защита не поставилась: {e}"));
+                if want == firewall::Guard::Full {
+                    Err(tf!("leak protection was not set: {e}", "защита от утечек не поставилась: {e}"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
 
     /// Кому можно в интернет мимо перехвата: Xray и сам Shuntway (проверки прокси, обновление Xray).
     /// Пути — настоящие (через ссылки и junction): Windows сверяет программу по реальному пути.
@@ -759,7 +1427,7 @@ impl App {
         v
     }
 
-    /// Кнопка «Защита от утечек». Включить — интернет только через Xray (и при его падении, и при «Выключено»,
+    /// Кнопка «Постоянная защита». Включить — интернет только через Xray (и при его падении, и при «Выключено»,
     /// и при закрытом приложении), пока не выключат здесь или `--unblock`. Выключить — фильтры снимаются целиком.
     pub fn set_firewall(&mut self, on: bool) -> Result<String, String> {
         if on {
@@ -768,14 +1436,15 @@ impl App {
             firewall::enable(&apps)?;
             self.fw_apps = apps;
             self.s.firewall = true;
-            self.log.push(t!("leak protection enabled: internet via Xray only", "защита включена: в интернет только через Xray"));
-            self.save()?;
+            self.log.push(t!("permanent protection enabled: internet via Xray only", "постоянная защита включена: в интернет только через Xray"));
+            // «Только сайты» с постоянной защитой — перехват всего (`Settings::routes_only`): применить.
+            self.apply()?;
             Ok(if self.s.enabled && self.failure.is_none() {
-                t!("Leak protection enabled: internet via Xray only", "Защита включена: в интернет только через Xray").into()
+                t!("Permanent protection enabled: internet via Xray only", "Постоянная защита включена: в интернет только через Xray").into()
             } else {
                 t!(
-                    "Leak protection enabled. Xray is not running — no internet until turned on",
-                    "Защита включена. Xray сейчас не работает — интернета нет, пока не включите",
+                    "Permanent protection enabled. Xray is not running — no internet until turned on",
+                    "Постоянная защита включена. Xray сейчас не работает — интернета нет, пока не включите",
                 )
                 .into()
             })
@@ -783,9 +1452,9 @@ impl App {
             firewall::disable()?;
             self.fw_apps.clear();
             self.s.firewall = false;
-            self.log.push(t!("leak protection disabled: filters removed", "защита выключена: фильтры сняты"));
-            self.save()?;
-            Ok(t!("Leak protection disabled", "Защита выключена").into())
+            self.log.push(t!("permanent protection disabled: filters removed", "постоянная защита выключена: фильтры сняты"));
+            self.apply()?;
+            Ok(t!("Permanent protection disabled", "Постоянная защита выключена").into())
         }
     }
 
@@ -798,7 +1467,7 @@ impl App {
             if on != self.s.firewall {
                 self.s.firewall = on;
                 let state = if on { t!("on", "стоит") } else { t!("off", "снята") };
-                self.log.push(tf!("leak protection: in Windows it is {state}", "защита: в Windows она {state}"));
+                self.log.push(tf!("permanent protection: in Windows it is {state}", "постоянная защита: в Windows она {state}"));
                 let _ = self.save();
             }
         }
@@ -867,6 +1536,22 @@ impl App {
 }
 
 /// Пути программы — с настоящим регистром (Xray сравнивает пути с учётом регистра).
+/// Свой порт программе с ярлыком: прежний, если был; иначе первый свободный из 28100–28999, не занятый портами,
+/// другими программами и служебным портом.
+fn give_launch_port(s: &Settings, p: &mut Program, index: Option<usize>) {
+    let Some(l) = p.launch.as_mut() else { return };
+    if l.port == 0 {
+        l.port = index.and_then(|i| s.programs.get(i)).and_then(|x| x.launch.as_ref()).map(|x| x.port).unwrap_or(0);
+    }
+    if l.port != 0 {
+        return;
+    }
+    let used: Vec<u16> = s.ports.iter().map(|x| x.port).chain(s.launch_ports().map(|(_, n)| n)).chain([s.api_port]).collect();
+    l.port = (28100..29000)
+        .find(|n| !used.contains(n) && (cfg!(test) || crate::check::port_busy("127.0.0.1", *n).is_none()))
+        .unwrap_or(0);
+}
+
 fn normalize_program(mut p: Program) -> Program {
     let fix = |s: &str| -> String {
         if !(s.contains('\\') || s.contains('/')) {
@@ -890,7 +1575,7 @@ fn normalize_program(mut p: Program) -> Program {
 fn server(k: &ProxyKind) -> Option<&ProxyServer> {
     match k {
         ProxyKind::Http(s) | ProxyKind::Socks(s) => Some(s),
-        ProxyKind::Vless(_) => None,
+        ProxyKind::Vless(_) | ProxyKind::Xray(_) => None,
     }
 }
 
@@ -905,6 +1590,50 @@ fn same_login(a: &ProxyKind, b: &ProxyKind) -> bool {
 }
 
 /// Латиница для id.
+/// Выключить автовыбор у групп `ids`; группы, чей «Авто» где-то выбран, пропускаются (иначе трафик ушёл бы в блок).
+/// Возвращает (выключены, пропущены) — названия.
+fn auto_off(s: &mut Settings, ids: &[String]) -> (Vec<String>, Vec<String>) {
+    let (mut done, mut skipped) = (Vec::new(), Vec::new());
+    for id in ids {
+        let (a, b, c, vpn) = s.usage(&subscription::auto_id(id));
+        let Some(g) = s.groups.iter_mut().find(|g| &g.id == id && g.auto) else { continue };
+        if a + b + c > 0 || vpn {
+            skipped.push(g.name.clone());
+        } else {
+            g.auto = false;
+            done.push(g.name.clone());
+        }
+    }
+    (done, skipped)
+}
+
+fn auto_off_message(done: &[String], skipped: &[String]) -> String {
+    let mut msg = String::new();
+    if !done.is_empty() {
+        msg = tf!("Auto exit off also in: {}", "Выход «Авто» выключен и в: {}", done.join(", "));
+    }
+    if !skipped.is_empty() {
+        if !msg.is_empty() {
+            msg.push_str(". ");
+        }
+        msg += &tf!(
+            "Left on (\"Auto\" is selected somewhere): {}",
+            "Оставлен включённым (его «Авто» где-то выбран): {}",
+            skipped.join(", ")
+        );
+    }
+    msg
+}
+
+/// Название подписки: от провайдера, иначе адрес сайта из ссылки.
+pub fn sub_title(s: &Subscription) -> String {
+    if !s.info.title.is_empty() {
+        return s.info.title.clone();
+    }
+    let host = s.url.split("://").nth(1).unwrap_or(&s.url).split(['/', '?', '#']).next().unwrap_or("");
+    host.to_string()
+}
+
 fn latin(name: &str) -> String {
     name.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
@@ -929,9 +1658,295 @@ mod tests {
             failure: None,
             last_recover: None,
             fw_apps: Vec::new(),
-            structure: String::new(),
+            guard: Default::default(),
+            routes: Default::default(),
+            live: None,
+            dns: None,
+            dns_plan: Default::default(),
+            on_site: None,
             settings_path: path,
         }
+    }
+
+    fn sub_fetched(addrs: &[(&str, &str)]) -> Fetched {
+        let servers = addrs
+            .iter()
+            .map(|(key, addr)| subscription::Server {
+                key: key.to_string(),
+                kind: ProxyKind::Socks(ProxyServer { address: addr.to_string(), port: 1080, ..Default::default() }),
+            })
+            .collect();
+        Fetched { sections: vec![subscription::Section { name: "Germany".into(), servers, balancer: true, dup_of: None }], ..Default::default() }
+    }
+
+    fn auto_app() -> (App, String, Vec<String>) {
+        let mut a = test_app();
+        let ids: Vec<String> = (1..=3).map(|i| format!("p{i}")).collect();
+        let proxies = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| Proxy {
+                id: id.clone(),
+                name: String::new(),
+                kind: ProxyKind::Socks(ProxyServer { address: format!("203.0.113.{}", i + 1), port: 1080, ..Default::default() }),
+                check: None,
+                gone: false,
+            })
+            .collect();
+        a.s.groups = vec![Group { id: "g".into(), name: "G".into(), proxies, auto: true, autosel: AutoSettings::on(), ..Default::default() }];
+        // Включено, «Всё, кроме…»: действуют и порты, и сайты, и выход VPN.
+        a.s.enabled = true;
+        a.s.mode = Mode::AllExcept;
+        (a, subscription::auto_id("g"), ids)
+    }
+
+    fn set_ms(a: &mut App, id: &str, ms: Option<u32>) {
+        let c = match ms {
+            Some(ms) => Check { ok: true, ms, ..Default::default() },
+            None => Check { ok: false, ..Default::default() },
+        };
+        a.set_check(id, c, None);
+    }
+
+    #[test]
+    fn auto_switches_only_on_failure_by_default() {
+        let (mut a, auto, ids) = auto_app();
+        a.s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(auto.clone()), sites: false });
+        set_ms(&mut a, &ids[0], Some(300));
+        set_ms(&mut a, &ids[1], Some(80));
+        set_ms(&mut a, &ids[2], Some(120));
+        // Первый выбор — лучший, без сообщения.
+        assert_eq!(a.auto_checked("g", 1000).unwrap(), None);
+        assert_eq!(a.s.groups[0].autosel.pick, ids[1]);
+        assert_eq!(a.s.groups[0].autosel.checked, 1000);
+        assert_eq!(a.s.out_tag(&Target::Proxy(auto.clone())), ids[1]);
+        // Стал быстрее другой — по умолчанию остаёмся.
+        set_ms(&mut a, &ids[0], Some(20));
+        assert_eq!(a.auto_checked("g", 2000).unwrap(), None);
+        assert_eq!(a.s.groups[0].autosel.pick, ids[1]);
+        // Текущий упал — на лучший из живых, с сообщением.
+        set_ms(&mut a, &ids[1], None);
+        let msg = a.auto_checked("g", 3000).unwrap().unwrap();
+        assert!(msg.contains("203.0.113.1"), "{msg}");
+        assert_eq!(a.s.out_tag(&Target::Proxy(auto.clone())), ids[0]);
+        // Упали все — выбор остаётся прежним (не на что переключать).
+        for id in &ids {
+            set_ms(&mut a, id, None);
+        }
+        assert_eq!(a.auto_checked("g", 4000).unwrap(), None);
+        assert_eq!(a.s.groups[0].autosel.pick, ids[0]);
+    }
+
+    #[test]
+    fn auto_faster_needs_real_gain() {
+        let (mut a, auto, ids) = auto_app();
+        a.s.vpn = Some(auto.clone());
+        a.s.groups[0].autosel.faster = true;
+        set_ms(&mut a, &ids[0], Some(200));
+        a.auto_checked("g", 1).unwrap();
+        assert_eq!(a.s.groups[0].autosel.pick, ids[0]);
+        // На 20 мс быстрее — не повод.
+        set_ms(&mut a, &ids[1], Some(180));
+        assert_eq!(a.auto_checked("g", 2).unwrap(), None);
+        // Вдвое быстрее — переходим.
+        set_ms(&mut a, &ids[2], Some(90));
+        assert!(a.auto_checked("g", 3).unwrap().is_some());
+        assert_eq!(a.s.vpn_tag(), ids[2]);
+    }
+
+    /// Фоновая проверка «Авто» — только когда он действует: Shuntway включена и режим использует эту цель.
+    #[test]
+    fn autos_only_when_active() {
+        let (mut a, auto, _) = auto_app();
+        a.s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(auto.clone()), sites: false });
+        assert_eq!(a.autos_due(10_000).0, ["g"]);
+        a.s.enabled = false;
+        assert!(a.autos_due(10_000).0.is_empty(), "выключено — ничего");
+        a.s.enabled = true;
+        a.s.mode = Mode::AllVpn;
+        assert!(a.autos_due(10_000).0.is_empty(), "«Всё через VPN»: порты идут через выход VPN, «Авто» порта не действует");
+        a.s.vpn = Some(auto.clone());
+        assert_eq!(a.autos_due(10_000).0, ["g"]);
+        a.s.mode = Mode::PortsOnly;
+        a.s.ports.clear();
+        assert!(a.autos_due(10_000).0.is_empty(), "«Только порты»: выход VPN не действует");
+    }
+
+    #[test]
+    fn auto_off_refused_while_used_and_due() {
+        let (mut a, auto, _) = auto_app();
+        // Нигде не выбран — в фоне ничего.
+        assert_eq!(a.autos_due(10_000), (vec![], None));
+        a.s.sites.push(Site { domain: "example.org".into(), extra: vec![], target: Target::Proxy(auto.clone()) });
+        assert_eq!(a.autos_due(10_000).0, ["g"]);
+        a.s.groups[0].autosel.checked = 10_000;
+        assert_eq!(a.autos_due(10_000), (vec![], Some(10_000 + 15 * 60)));
+        // «Не проверять» — тоже ничего.
+        a.s.groups[0].autosel.every = 0;
+        assert_eq!(a.autos_due(99_999), (vec![], None));
+        let err = a.set_group_auto("g", false, AutoSettings::default()).unwrap_err();
+        assert!(err.contains('1'), "{err}");
+        a.s.sites.clear();
+        a.set_group_auto("g", false, AutoSettings::default()).unwrap();
+        assert!(a.s.auto_group(&auto).is_none());
+        assert_eq!(a.s.out_tag(&Target::Proxy(auto)), BLOCK);
+    }
+
+    #[test]
+    fn pin_auto_keeps_until_failure() {
+        let (mut a, auto, ids) = auto_app();
+        a.s.vpn = Some(auto.clone());
+        set_ms(&mut a, &ids[0], Some(50));
+        set_ms(&mut a, &ids[1], Some(300));
+        a.auto_checked("g", 1).unwrap();
+        assert_eq!(a.s.vpn_tag(), ids[0]);
+        a.pin_auto(&ids[1]).unwrap();
+        assert_eq!(a.s.vpn_tag(), ids[1]);
+        // Медленнее, но отвечает — остаётся на закреплённом.
+        assert_eq!(a.auto_checked("g", 2).unwrap(), None);
+        assert_eq!(a.s.vpn_tag(), ids[1]);
+        set_ms(&mut a, &ids[1], None);
+        assert!(a.auto_checked("g", 3).unwrap().is_some());
+        assert_eq!(a.s.vpn_tag(), ids[0]);
+        a.s.groups[0].auto = false;
+        assert!(a.pin_auto(&ids[0]).is_err());
+    }
+
+    #[test]
+    fn switch_mode_and_exit_at_once() {
+        let (mut a, auto, ids) = auto_app();
+        a.s.mode = Mode::PortsOnly;
+        // В режим «всё через VPN» без выхода — нельзя; с выходом в том же нажатии — можно.
+        assert!(a.switch(Some(Mode::AllVpn), None).is_err());
+        a.switch(Some(Mode::AllVpn), Some(ids[1].clone())).unwrap();
+        assert_eq!((a.s.mode, a.s.vpn.clone()), (Mode::AllVpn, Some(ids[1].clone())));
+        a.switch(None, Some(auto.clone())).unwrap();
+        assert_eq!(a.s.vpn, Some(auto));
+        assert!(a.s.enabled);
+    }
+
+    /// Заголовок подписки — родитель разделов под ним, подписка — всех: выключение каскадом, включение — только у себя.
+    #[test]
+    fn auto_off_cascades_to_children() {
+        let mut a = test_app();
+        let sec = |name: &str, addr: &str| subscription::Section {
+            name: name.into(),
+            servers: vec![
+                subscription::Server { key: "a".into(), kind: ProxyKind::Socks(ProxyServer { address: addr.into(), port: 1, ..Default::default() }) },
+                subscription::Server { key: "b".into(), kind: ProxyKind::Socks(ProxyServer { address: addr.into(), port: 2, ..Default::default() }) },
+            ],
+            balancer: true,
+            dup_of: None,
+        };
+        let f = Fetched { sections: vec![sec("⬇️ VPN ⬇️", "203.0.113.1"), sec("DE", "203.0.113.2"), sec("FR", "203.0.113.3")], ..Default::default() };
+        a.add_subscription(Subscription { url: "https://example.org/s".into(), ..Default::default() }, &f, 1).unwrap();
+        let gid = |a: &App, n: &str| a.s.groups.iter().find(|g| g.name == n).unwrap().id.clone();
+        let (hdr, de, fr) = (gid(&a, "⬇️ VPN ⬇️"), gid(&a, "DE"), gid(&a, "FR"));
+        assert_eq!(a.s.children(&hdr), [de.clone(), fr.clone()]);
+        // «Авто» FR выбран для порта — его каскад не выключает.
+        a.s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(subscription::auto_id(&fr)), sites: false });
+        let msg = a.set_group_auto(&hdr, false, AutoSettings::on()).unwrap();
+        assert!(msg.contains("DE") && msg.contains("FR"), "{msg}");
+        let auto = |a: &App, id: &str| a.s.groups.iter().find(|g| g.id == id).unwrap().auto;
+        assert!(!auto(&a, &hdr) && !auto(&a, &de) && auto(&a, &fr));
+        // Включили у ребёнка — только у него; у родителя — только у родителя.
+        a.set_group_auto(&de, true, AutoSettings::on()).unwrap();
+        assert!(auto(&a, &de) && !auto(&a, &hdr));
+        a.set_group_auto(&hdr, true, AutoSettings::on()).unwrap();
+        assert!(auto(&a, &hdr) && auto(&a, &de));
+        // Подписка — родитель всех.
+        let sub = a.s.subs[0].id.clone();
+        a.set_sub_auto(&sub, false).unwrap();
+        assert!(!auto(&a, &hdr) && !auto(&a, &de) && auto(&a, &fr));
+        a.set_sub_auto(&sub, true).unwrap();
+        assert!(auto(&a, &hdr) && auto(&a, &de) && auto(&a, &fr));
+    }
+
+    #[test]
+    fn check_result_goes_to_all_copies() {
+        let (mut a, _, ids) = auto_app();
+        let kind = a.s.proxy(&ids[0]).unwrap().kind.clone();
+        a.s.groups.push(Group { id: "g2".into(), name: "G2".into(), proxies: vec![Proxy { id: "copy".into(), name: String::new(), kind, check: None, gone: false }], ..Default::default() });
+        a.set_check(&ids[0], Check { ok: true, ms: 77, ..Default::default() }, None);
+        assert_eq!(a.s.proxy("copy").unwrap().check.as_ref().unwrap().ms, 77);
+        assert!(a.s.proxy(&ids[1]).unwrap().check.is_none(), "другой сервер не трогается");
+        a.set_check(&ids[0], Check::default(), Some("timeout".into()));
+        assert_eq!(a.check_errors.get("copy").map(String::as_str), Some("timeout"));
+    }
+
+    #[test]
+    fn assigned_lists_where_used() {
+        let (mut a, auto, ids) = auto_app();
+        a.s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(ids[1].clone()), sites: false });
+        a.s.ports.push(Port { listen: "127.0.0.1".into(), port: 18120, name: String::new(), target: Target::Proxy(auto.clone()), sites: false });
+        a.s.sites.push(Site { domain: "example.org".into(), extra: vec![], target: Target::Port(18119) });
+        a.s.vpn = Some(ids[1].clone());
+        a.s.groups[0].autosel.pick = ids[2].clone();
+        let got = a.assigned();
+        let find = |id: &str| got.iter().find(|x| x.0 == id).map(|x| x.1.join(", ")).unwrap_or_default();
+        assert_eq!(got[0].0, auto, "«Авто» — первым, как в группе");
+        assert!(find(&auto).contains("18120"));
+        let p1 = find(&ids[1]);
+        assert!(p1.contains("18119") && p1.contains("example.org") && p1.contains("VPN"), "{p1}");
+        assert!(find(&ids[2]).contains('G'), "сервер, выбранный «Авто», — тоже назначен");
+        assert!(got.iter().all(|x| x.0 != ids[0]), "не используемый — не в списке");
+    }
+
+    #[test]
+    fn view_folds_defaults() {
+        let v = View::default();
+        assert!(v.open("sub:sub1"));
+        assert!(!v.open("hdr:sub1:Reserve"));
+        let mut v = v;
+        v.folds.insert("hdr:sub1:Reserve".into(), true);
+        assert!(v.open("hdr:sub1:Reserve"));
+    }
+
+    #[test]
+    fn light_check_keeps_exit_info() {
+        let (mut a, _, ids) = auto_app();
+        a.set_check(&ids[0], Check { ok: true, ms: 150, exit_ip: "198.51.100.9".into(), country: "NL".into(), ..Default::default() }, None);
+        a.set_check(&ids[0], Check { ok: true, ms: 40, light: true, ..Default::default() }, None);
+        let c = a.s.proxy(&ids[0]).unwrap().check.clone().unwrap();
+        assert_eq!((c.ms, c.exit_ip.as_str(), c.country.as_str(), c.light), (40, "198.51.100.9", "NL", true));
+    }
+
+    #[test]
+    fn subscription_add_update_remove() {
+        let mut a = test_app();
+        let sub = Subscription { url: "https://example.org/sub/abc".into(), ..Default::default() };
+        let msg = a.add_subscription(sub.clone(), &sub_fetched(&[("de", "203.0.113.1"), ("de-2", "203.0.113.2")]), 100).unwrap();
+        assert!(msg.contains("example.org"), "{msg}");
+        assert!(a.add_subscription(sub, &sub_fetched(&[]), 100).is_err(), "та же ссылка — второй раз нельзя");
+        let id = a.s.subs[0].id.clone();
+        let g = a.s.groups.iter().find(|g| g.sub == id).unwrap().clone();
+        assert!(g.auto);
+        // Порт на «Авто», VPN — на сервер «de». Не проверяли — «Авто» идёт через первый.
+        let auto = subscription::auto_id(&g.id);
+        a.s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(auto.clone()), sites: false });
+        a.s.vpn = Some(g.proxies[0].id.clone());
+        assert_eq!(a.s.out_tag(&Target::Proxy(auto.clone())), g.proxies[0].id);
+        assert!(a.auto_needs_check(&g.id));
+        // Ошибка обновления: серверы прежние, причина запомнена.
+        assert!(a.apply_fetched(&id, Err("no connection".into()), 200).is_err());
+        assert_eq!(a.s.subs[0].error, "no connection");
+        assert_eq!(a.s.subs[0].updated, 100);
+        assert_eq!(a.s.proxies().filter(|p| !p.id.is_empty()).count(), 2);
+        // Провайдер сменил адрес «de» — VPN остаётся на нём.
+        a.apply_fetched(&id, Ok(sub_fetched(&[("de", "203.0.113.9"), ("de-2", "203.0.113.2")])), 300).unwrap();
+        assert!(a.s.subs[0].error.is_empty());
+        assert_eq!(a.s.proxy(a.s.vpn.as_deref().unwrap()).unwrap().kind.endpoint(), "203.0.113.9:1080");
+        // Удалили группу подписки — раздел больше не берётся.
+        a.remove_group(&g.id).unwrap();
+        assert_eq!(a.s.subs[0].off, ["Germany"]);
+        a.apply_fetched(&id, Ok(sub_fetched(&[("de", "203.0.113.9")])), 400).unwrap();
+        assert!(a.s.groups.iter().all(|x| x.sub != id));
+        // Срок обновления: как просит провайдер, не сказал — раз в сутки.
+        assert_eq!(a.subs_due(400 + 3600).0.len(), 0);
+        assert_eq!(a.subs_due(400 + 24 * 3600).0, std::slice::from_ref(&id));
+        a.remove_subscription(&id).unwrap();
+        assert!(a.s.subs.is_empty());
+        assert_eq!(a.s.out_tag(&Target::Proxy(auto)), BLOCK);
     }
 
     #[test]
@@ -970,7 +1985,7 @@ mod tests {
         a.add_port("127.0.0.1", 8119, "", Target::Direct).unwrap(); // порты 8119 и выше — обычные
         assert!(a.add_port("10.0.0.1", 18131, "", Target::Direct).is_err());
         a.add_port("127.0.0.1", 18131, "", Target::Direct).unwrap();
-        a.s.programs.push(Program { name: "A".into(), root: "C:\\A".into(), files: vec![], target: Target::Port(18131) });
+        a.s.programs.push(Program { name: "A".into(), root: "C:\\A".into(), files: vec![], target: Target::Port(18131), launch: None });
         a.update_port(18131, "127.0.0.1", 18132, "", Target::Direct).unwrap();
         assert_eq!(a.s.programs[0].target, Target::Port(18132));
     }
@@ -988,7 +2003,7 @@ mod tests {
     fn mode_needs_vpn() {
         let mut a = test_app();
         assert!(a.set_mode(Mode::AllVpn).is_err());
-        a.s.groups[0].proxies.push(Proxy { id: "nl".into(), name: String::new(), kind: ProxyKind::Socks(ProxyServer { address: "1.1.1.1".into(), port: 1, ..Default::default() }), check: None });
+        a.s.groups[0].proxies.push(Proxy { id: "nl".into(), name: String::new(), kind: ProxyKind::Socks(ProxyServer { address: "1.1.1.1".into(), port: 1, ..Default::default() }), check: None, gone: false });
         a.use_as_vpn("nl").unwrap_or_default();
         assert_eq!(a.s.vpn.as_deref(), Some("nl"));
         assert_eq!(a.s.mode, Mode::PortsPrograms, "режим не меняется");

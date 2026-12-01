@@ -77,6 +77,11 @@ impl Core {
         self.job = None;
     }
 
+    /// Номер процесса Xray (для проверки, что изменения шли без перезапуска).
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
     pub fn running(&mut self) -> bool {
         match &mut self.child {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -145,6 +150,98 @@ impl Core {
             self.log.push(t!("Xray stopped", "Xray остановлен"));
         }
         self.job = None;
+    }
+
+    /// Применить новый конфиг к работающему Xray без перезапуска: только разница — выходы и порты (добавить,
+    /// заменить, убрать) и все правила. Порядок такой, чтобы правила ни на миг не ссылались на то, чего нет:
+    /// новые выходы и порты → правила → убрать ненужное. Перехват, DNS и прочее должны совпадать (это решает
+    /// вызывающий, `App::apply_now`). Ошибка — вызывающий перезапускает Xray целиком.
+    pub fn apply_live(&self, api_port: u16, cur: &serde_json::Value, next: &serde_json::Value) -> Result<(), String> {
+        use serde_json::{json, Value};
+        let by_tag = |v: &Value| -> std::collections::BTreeMap<String, Value> {
+            v.as_array().into_iter().flatten().filter_map(|x| Some((x["tag"].as_str()?.to_string(), x.clone()))).collect()
+        };
+        let (old_out, new_out) = (by_tag(&cur["outbounds"]), by_tag(&next["outbounds"]));
+        let (old_in, new_in) = (by_tag(&cur["inbounds"]), by_tag(&next["inbounds"]));
+        // Изменился — сначала убрать прежний (тег занят), потом добавить новый.
+        let changed = |old: &std::collections::BTreeMap<String, Value>, new: &std::collections::BTreeMap<String, Value>| -> (Vec<String>, Vec<Value>) {
+            let mut remove = Vec::new();
+            let mut add = Vec::new();
+            for (tag, v) in new {
+                match old.get(tag) {
+                    Some(o) if o == v => {}
+                    Some(_) => {
+                        remove.push(tag.clone());
+                        add.push(v.clone());
+                    }
+                    None => add.push(v.clone()),
+                }
+            }
+            (remove, add)
+        };
+        let (out_replace, out_add) = changed(&old_out, &new_out);
+        let (in_replace, in_add) = changed(&old_in, &new_in);
+        if !out_replace.is_empty() {
+            self.api(api_port, "rmo", &out_replace, None)?;
+        }
+        if !out_add.is_empty() {
+            self.api(api_port, "ado", &[], Some(&json!({ "outbounds": out_add })))?;
+        }
+        if !in_replace.is_empty() {
+            self.api(api_port, "rmi", &in_replace, None)?;
+        }
+        if !in_add.is_empty() {
+            self.api(api_port, "adi", &[], Some(&json!({ "inbounds": in_add })))?;
+            // Xray открывает новый порт не мгновенно: ждём (до 2 с), чтобы программа не получила отказ.
+            for i in &in_add {
+                let (Some(port), Some(listen)) = (i["port"].as_u64(), i["listen"].as_str()) else { continue };
+                let host = if listen == "0.0.0.0" { "127.0.0.1" } else { listen };
+                let Ok(addr) = format!("{host}:{port}").parse::<std::net::SocketAddr>() else { continue };
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_secs(2)
+                    && std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).is_err()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        if cur["routing"] != next["routing"] || !out_add.is_empty() || !in_add.is_empty() {
+            self.api(api_port, "adrules", &[], Some(&json!({ "routing": next["routing"] })))?;
+        }
+        let out_gone: Vec<String> = old_out.keys().filter(|t| !new_out.contains_key(*t)).cloned().collect();
+        let in_gone: Vec<String> = old_in.keys().filter(|t| !new_in.contains_key(*t)).cloned().collect();
+        if !out_gone.is_empty() {
+            self.api(api_port, "rmo", &out_gone, None)?;
+        }
+        if !in_gone.is_empty() {
+            self.api(api_port, "rmi", &in_gone, None)?;
+        }
+        Ok(())
+    }
+
+    /// `xray api <cmd>`: теги — аргументами, данные — файлом JSON.
+    fn api(&self, api_port: u16, cmd: &str, tags: &[String], data: Option<&serde_json::Value>) -> Result<(), String> {
+        let exe = self.exe.as_ref().ok_or(t!("Xray is not running", "Xray не запущен"))?;
+        let server = format!("--server=127.0.0.1:{api_port}");
+        let mut args: Vec<&str> = vec!["api", cmd, &server];
+        args.extend(tags.iter().map(String::as_str));
+        let file = match data {
+            Some(v) => {
+                let f = paths::run_dir().join(format!("api-{cmd}.json"));
+                write_json(&f, v)?;
+                Some(f)
+            }
+            None => None,
+        };
+        let out = run(exe, &args, file.as_deref());
+        if let Some(f) = &file {
+            let _ = std::fs::remove_file(f);
+        }
+        let out = out?;
+        if !out.0 {
+            return Err(tf!("Xray did not accept the change ({cmd}): {}", "Xray не принял изменение ({cmd}): {}", out.1.trim()));
+        }
+        Ok(())
     }
 
     /// Заменяет все правила в работающем Xray без перезапуска.
@@ -304,13 +401,152 @@ pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate
     }
     let _ = std::fs::remove_file(&cfg);
     let r = if ready {
-        crate::check::via_port(port)
+        // Проверка по кнопке — заодно IPv6 у сервера, параллельно.
+        let probe = std::thread::spawn(move || crate::check::ipv6_via(&format!("http://127.0.0.1:{port}")));
+        let (mut c, e) = crate::check::via_port(port);
+        c.ipv6 = probe.join().ok();
+        (c, e)
     } else {
         fail(t!("Xray for the check did not start (settings of this proxy?)", "Xray для проверки не запустился (настройки этого прокси?)").into())
     };
     let _ = child.kill();
     let _ = child.wait();
     r
+}
+
+/// Проверить группу: `light` — только подключение к серверам; иначе полная проверка, где VLESS, HTTPS и выходы
+/// подписок идут через ОДИН временный Xray на всю группу (у каждого прокси свой вход на свободном порту), а не по
+/// Xray на прокси. Рабочий Xray не трогается; конфиг удаляется, как только Xray его прочитал. `done` — на каждый
+/// результат, из рабочих потоков. Возвращается, когда проверено всё.
+pub fn check_group<F>(exe: Option<&Path>, items: Vec<(String, crate::model::ProxyKind)>, light: bool, ipv6: bool, done: F)
+where
+    F: Fn(String, crate::model::Check, Option<String>) + Send + Sync + 'static,
+{
+    use crate::check::{self, many_with, PARALLEL};
+    use crate::model::{Check, ProxyKind};
+    // Одинаковый сервер (те же настройки целиком) — один раз: результат `App::set_check` прописывает всем копиям.
+    let mut items = items;
+    let mut seen: Vec<ProxyKind> = Vec::new();
+    items.retain(|(_, k)| {
+        if seen.contains(k) {
+            return false;
+        }
+        seen.push(k.clone());
+        true
+    });
+    if light {
+        return many_with(items, PARALLEL, check::reach, done);
+    }
+    let direct = |k: &ProxyKind| matches!(k, ProxyKind::Socks(_)) || matches!(k, ProxyKind::Http(s) if !s.tls);
+    let (plain, tunneled): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, k)| direct(k));
+    let mut child = None;
+    let mut _job = None;
+    let mut jobs: Vec<(String, Result<u16, String>)> = Vec::new();
+    let mut alone: Vec<(String, ProxyKind)> = Vec::new();
+    if !tunneled.is_empty() {
+        match start_check_xray(exe, &tunneled) {
+            Ok((c, ports, job)) => {
+                child = Some(c);
+                _job = job;
+                jobs = tunneled.iter().zip(ports).map(|((id, _), p)| (id.clone(), Ok(p))).collect();
+            }
+            Err(_) => alone = tunneled.clone(),
+        }
+    }
+    enum How {
+        Direct(Box<ProxyKind>),
+        Port(Result<u16, String>),
+        // Общий временный Xray не поднялся (у какого-то сервера настройки, которых Xray не принял) — этот сервер
+        // проверяется своим временным Xray: битый покажет свою ошибку, остальные — свой результат.
+        Alone(Box<ProxyKind>),
+    }
+    let mut all: Vec<(String, How)> = plain.into_iter().map(|(id, k)| (id, How::Direct(Box::new(k)))).collect();
+    all.extend(jobs.into_iter().map(|(id, p)| (id, How::Port(p))));
+    all.extend(alone.into_iter().map(|(id, k)| (id, How::Alone(Box::new(k)))));
+    let exe_one = exe.map(Path::to_path_buf);
+    // IPv6 у сервера (`ipv6`) — параллельно с основной проверкой, через тот же путь.
+    let with_v6 = move |url: Option<String>, main: &dyn Fn() -> (Check, Option<String>)| {
+        let probe = url.filter(|_| ipv6).map(|u| std::thread::spawn(move || check::ipv6_via(&u)));
+        let (mut c, e) = main();
+        if let Some(h) = probe {
+            c.ipv6 = h.join().ok();
+        }
+        (c, e)
+    };
+    many_with(
+        all,
+        PARALLEL,
+        move |h: &How| match h {
+            How::Direct(k) => with_v6(k.url(), &|| check::proxy(k)),
+            How::Port(Ok(p)) => with_v6(Some(format!("http://127.0.0.1:{p}")), &|| check::via_port(*p)),
+            How::Port(Err(e)) => (Check { ok: false, at: clock()[..5].to_string(), ..Default::default() }, Some(e.clone())),
+            How::Alone(k) => match &exe_one {
+                Some(x) => check_via_temp_xray(x, k),
+                None => (Check { ok: false, at: clock()[..5].to_string(), ..Default::default() }, Some(t!("Xray is not installed yet", "Xray ещё не установлен").into())),
+            },
+        },
+        done,
+    );
+    if let Some(mut c) = child {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
+/// Временный Xray для проверки группы: вход i (HTTP на 127.0.0.1) → выход i. Готов — когда открыт последний вход.
+fn start_check_xray(exe: Option<&Path>, items: &[(String, crate::model::ProxyKind)]) -> Result<(Child, Vec<u16>, Option<Job>), String> {
+    let exe = exe.ok_or(t!("Xray is not installed yet", "Xray ещё не установлен"))?;
+    // Свободные порты — сразу на все (держим, пока не узнали все номера, чтобы не получить один и тот же дважды).
+    let listeners: Vec<std::net::TcpListener> = (0..items.len())
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+        .collect::<Result<_, _>>()
+        .map_err(|e| tf!("no free local port: {e}", "нет свободного локального порта: {e}"))?;
+    let ports: Vec<u16> = listeners.iter().filter_map(|l| l.local_addr().ok()).map(|a| a.port()).collect();
+    drop(listeners);
+    let inbounds: Vec<_> =
+        ports.iter().enumerate().map(|(i, p)| serde_json::json!({ "tag": format!("in-{i}"), "listen": "127.0.0.1", "port": p, "protocol": "http" })).collect();
+    let outbounds: Vec<_> = items.iter().enumerate().map(|(i, (_, k))| xrayconf::proxy_outbound(&format!("out-{i}"), k)).collect();
+    let rules: Vec<_> = (0..items.len()).map(|i| serde_json::json!({ "inboundTag": [format!("in-{i}")], "outboundTag": format!("out-{i}") })).collect();
+    let conf = serde_json::json!({ "log": { "loglevel": "none" }, "inbounds": inbounds, "outbounds": outbounds, "routing": { "rules": rules } });
+    let cfg = paths::run_dir().join(format!("check-group-{}.json", ports[0]));
+    write_json(&cfg, &conf)?;
+    let spawned = Command::new(exe)
+        .args(["run", "-c"])
+        .arg(&cfg)
+        .current_dir(exe.parent().unwrap_or(Path::new(".")))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+    let mut c = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = std::fs::remove_file(&cfg);
+            return Err(tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"));
+        }
+    };
+    let job = Job::new().and_then(|j| j.assign(&c).map(|_| j)).ok();
+    let last = std::net::SocketAddr::from(([127, 0, 0, 1], *ports.last().unwrap()));
+    let t0 = std::time::Instant::now();
+    let mut ready = false;
+    while t0.elapsed() < std::time::Duration::from_secs(8) {
+        if matches!(c.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if std::net::TcpStream::connect_timeout(&last, std::time::Duration::from_millis(200)).is_ok() {
+            ready = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&cfg);
+    if !ready {
+        let _ = c.kill();
+        let _ = c.wait();
+        return Err(t!("Xray for the check did not start (settings of some proxy?)", "Xray для проверки не запустился (настройки какого-то прокси?)").into());
+    }
+    Ok((c, ports, job))
 }
 
 /// Job Object с «убить всех при закрытии»: Xray не переживёт приложение, даже если оно упадёт.
@@ -367,5 +603,73 @@ mod tests {
     fn strip_time() {
         assert_eq!(strip_xray_time("2026/11/07 14:00:07.042551 [Warning] x"), "[Warning] x");
         assert_eq!(strip_xray_time("plain"), "plain");
+    }
+}
+
+/// Живая проверка применения на лету: настоящий Xray на тестовых портах, без перехвата.
+/// `cargo test --lib live_apply -- --ignored --nocapture`.
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::model::{Group, Port, Proxy, ProxyKind, ProxyServer, Settings, Target};
+
+    /// Запрос через порт; разовый сбой сети — повтор.
+    fn curl(port: u16) -> bool {
+        (0..2).any(|_| curl_once(port))
+    }
+
+    fn curl_once(port: u16) -> bool {
+        Command::new("curl.exe")
+            .args(["-s", "-m", "8", "-o", "NUL", "-w", "%{http_code}", "-x", &format!("http://127.0.0.1:{port}"), "https://www.cloudflare.com/cdn-cgi/trace"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "200")
+            .unwrap_or(false)
+    }
+
+    fn lso(exe: &Path, api: u16) -> String {
+        run(exe, &["api", "lso", &format!("--server=127.0.0.1:{api}")], None).map(|o| o.1).unwrap_or_default()
+    }
+
+    #[test]
+    #[ignore]
+    fn live_apply() {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let exe = std::path::PathBuf::from(format!(r"{local}\Shuntway\core\26.11.9\xray.exe"));
+        let mut s = Settings::first_run();
+        s.api_port = 18298;
+        s.enabled = true;
+        let dummy = |id: &str, port: u16| Proxy { id: id.into(), name: String::new(), kind: ProxyKind::Socks(ProxyServer { address: "203.0.113.1".into(), port, ..Default::default() }), check: None, gone: false };
+        s.groups = vec![Group { id: "g".into(), name: "G".into(), proxies: vec![dummy("pa", 1080), dummy("pb", 1081)], ..Default::default() }];
+        s.ports = vec![Port { listen: "127.0.0.1".into(), port: 18291, name: String::new(), target: Target::Direct, sites: false }];
+        let caps = crate::xrayconf::Caps::default();
+        let mut core = Core::new(Log::default());
+        core.start(&exe, &s, caps, &[]).unwrap();
+        let pid = core.pid();
+        let mut cur = xrayconf::full_config(&s, caps, &[]);
+        assert!(curl(18291), "18291 напрямую");
+        assert!(!lso(&exe, 18298).contains("\"pa\""), "неиспользуемый выход не загружен");
+
+        // Добавить порт 18292 и второй порт на «pa»: на лету.
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18292, name: String::new(), target: Target::Direct, sites: false });
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18293, name: String::new(), target: Target::Proxy("pa".into()), sites: false });
+        let next = xrayconf::full_config(&s, caps, &[]);
+        core.apply_live(18298, &cur, &next).unwrap();
+        cur = next;
+        assert!(curl(18292), "новый порт открылся на лету");
+        assert!(lso(&exe, 18298).contains("\"pa\""), "выход pa добавлен");
+
+        // Порт 18293 — на «pb» (pa больше не нужен), порт 18291 убрать.
+        s.ports.retain(|p| p.port != 18291);
+        s.ports.iter_mut().find(|p| p.port == 18293).unwrap().target = Target::Proxy("pb".into());
+        let next = xrayconf::full_config(&s, caps, &[]);
+        core.apply_live(18298, &cur, &next).unwrap();
+        let out = lso(&exe, 18298);
+        println!("{}", out.lines().filter(|l| l.contains("\"tag\"")).collect::<Vec<_>>().join(" "));
+        assert!(out.contains("\"pb\"") && !out.contains("\"pa\""), "pa убран, pb добавлен");
+        assert!(!curl(18291), "убранный порт закрыт");
+        assert!(curl(18292), "остальные порты работают");
+        assert_eq!(core.pid(), pid, "Xray не перезапускался");
+        core.stop();
     }
 }

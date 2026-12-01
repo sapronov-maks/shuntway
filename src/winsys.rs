@@ -1,5 +1,6 @@
 //! Связь с Windows: канал «показать окно» для второго запуска, автозапуск через планировщик (только если
-//! пользователь включил), IPv6. Ничего не пишет в реестр и не трогает сетевые настройки.
+//! пользователь включил), IPv6, маршруты сайтов в адаптер перехвата (только в памяти, исчезают вместе с ним).
+//! Ничего не пишет в реестр и не трогает настройки настоящих адаптеров.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::FromRawHandle;
@@ -156,6 +157,229 @@ pub fn ipv6_enabled() -> bool {
     value & 0xFF != 0xFF
 }
 
+/// DNS-сервер настоящего адаптера и включено ли для него «Шифрование DNS» Windows (DoH).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsServer {
+    pub ip: std::net::IpAddr,
+    pub doh: bool,
+}
+
+/// DNS-серверы, которыми Windows пользуется без Shuntway: у адаптеров с маршрутом по умолчанию — заданные вручную
+/// (NameServer) или от роутера (DhcpNameServer), по порядку, без повторов. Свой адаптер перехвата (198.18.0.0/15)
+/// не в счёт. Только чтение реестра.
+pub fn dns_servers() -> Vec<DnsServer> {
+    let base = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+    let mut out: Vec<DnsServer> = Vec::new();
+    for guid in reg_subkeys(base) {
+        let key = format!(r"{base}\{guid}");
+        let gw = reg_any(&key, "DefaultGateway").or_else(|| reg_any(&key, "DhcpDefaultGateway")).unwrap_or_default();
+        if gw.split([' ', ',', '\0']).all(|x| x.trim().is_empty() || x.trim() == "0.0.0.0") {
+            continue;
+        }
+        let list = reg_any(&key, "NameServer").filter(|v| !v.trim().is_empty()).or_else(|| reg_any(&key, "DhcpNameServer")).unwrap_or_default();
+        for ip in list.split([' ', ',', '\0']).filter_map(|x| x.trim().parse::<std::net::IpAddr>().ok()) {
+            let ours = matches!(ip, std::net::IpAddr::V4(v) if v.octets()[0] == 198 && (v.octets()[1] & 0xfe) == 18);
+            if ours || out.iter().any(|d| d.ip == ip) {
+                continue;
+            }
+            let doh_key = format!(r"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{guid}\DohInterfaceSettings\Doh\{ip}");
+            let doh = reg_any(&doh_key, "DohFlags").is_some();
+            out.push(DnsServer { ip, doh });
+        }
+    }
+    out
+}
+
+/// Подразделы ключа HKLM.
+fn reg_subkeys(key: &str) -> Vec<String> {
+    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
+    let k = wide(key);
+    let mut h = HKEY::default();
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(k.as_ptr()), 0, KEY_READ, &mut h) }.is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0.. {
+        let mut buf = [0u16; 256];
+        let mut len = buf.len() as u32;
+        if unsafe { RegEnumKeyExW(h, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None) }.is_err() {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&buf[..len as usize]));
+    }
+    let _ = unsafe { RegCloseKey(h) };
+    out
+}
+
+/// Значение HKLM\key любого текстового вида (REG_SZ, REG_MULTI_SZ — строки через \0) или DWORD (как число).
+fn reg_any(key: &str, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, REG_DWORD, REG_VALUE_TYPE, RRF_RT_ANY};
+    let k = wide(key);
+    let n = wide(name);
+    let mut buf = vec![0u8; 4096];
+    let mut size = buf.len() as u32;
+    let mut ty = REG_VALUE_TYPE::default();
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(k.as_ptr()), PCWSTR(n.as_ptr()), RRF_RT_ANY, Some(&mut ty), Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
+    if r.is_err() {
+        return None;
+    }
+    if ty == REG_DWORD {
+        return Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]).to_string());
+    }
+    let words: Vec<u16> = buf[..size as usize].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    Some(String::from_utf16_lossy(&words).trim_end_matches('\0').to_string())
+}
+
+/// Есть ли у компьютера настоящий IPv6 в интернет: маршрут к внешнему IPv6-адресу идёт с внешнего (2000::/3)
+/// адреса. Без отправки пакетов (`connect` у UDP только выбирает маршрут), мгновенно. Внутренние `fe80::`/`fd..`
+/// и адрес самого перехвата (`fc00::`) не в счёт — так же решает и сама Windows, ходить ли по IPv6.
+pub fn ipv6_internet() -> bool {
+    let Ok(sock) = std::net::UdpSocket::bind("[::]:0") else { return false };
+    if sock.connect("[2001:4860:4860::8888]:53").is_err() {
+        return false;
+    }
+    match sock.local_addr() {
+        Ok(std::net::SocketAddr::V6(a)) => a.ip().segments()[0] & 0xe000 == 0x2000,
+        _ => false,
+    }
+}
+
+/// Запущен ли процесс с правами администратора (повышенный токен).
+pub fn is_elevated() -> bool {
+    use windows::Win32::Security::{TokenElevation, TOKEN_ELEVATION};
+    unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut e = TOKEN_ELEVATION::default();
+        let mut len = 0u32;
+        let r = GetTokenInformation(token, TokenElevation, Some(&mut e as *mut _ as *mut _), std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        let _ = CloseHandle(token);
+        r.is_ok() && e.TokenIsElevated != 0
+    }
+}
+
+/// Запустить этот же exe с правами администратора (окно разрешения Windows) с теми же параметрами. Отказ в
+/// разрешении — Err.
+pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_DEFAULT, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let params = args.iter().map(|a| if a.contains(' ') || a.is_empty() { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
+    let (verb, file, par) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_DEFAULT,
+        lpVerb: PCWSTR(verb.as_ptr()),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(par.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())
+}
+
+/// Папка рабочего стола (`desktop`) или меню «Пуск» → «Программы» этого пользователя.
+pub fn shell_folder(desktop: bool) -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Programs, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(if desktop { &FOLDERID_Desktop } else { &FOLDERID_Programs }, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s.map(std::path::PathBuf::from)
+    }
+}
+
+/// Ярлык `.lnk`: что запускать, с какими параметрами, иконка (файл и номер), описание. Есть — перезаписывается.
+pub fn create_shortcut(lnk: &std::path::Path, target: &std::path::Path, args: &str, icon: &std::path::Path, description: &str) -> Result<(), String> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        // Уже инициализирован в другом режиме — не ошибка: ярлык создаётся и так.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).map_err(|e| e.message())?;
+        let (t, a, i, d) = (wide(&target.to_string_lossy()), wide(args), wide(&icon.to_string_lossy()), wide(description));
+        link.SetPath(PCWSTR(t.as_ptr())).map_err(|e| e.message())?;
+        link.SetArguments(PCWSTR(a.as_ptr())).map_err(|e| e.message())?;
+        link.SetIconLocation(PCWSTR(i.as_ptr()), 0).map_err(|e| e.message())?;
+        link.SetDescription(PCWSTR(d.as_ptr())).map_err(|e| e.message())?;
+        if let Some(dir) = target.parent() {
+            let w = wide(&dir.to_string_lossy());
+            link.SetWorkingDirectory(PCWSTR(w.as_ptr())).map_err(|e| e.message())?;
+        }
+        let file: IPersistFile = link.cast().map_err(|e| e.message())?;
+        let l = wide(&lnk.to_string_lossy());
+        file.Save(PCWSTR(l.as_ptr()), true).map_err(|e| e.message())
+    }
+}
+
+/// Есть ли адаптер с таким именем (адаптер перехвата появился). Только чтение.
+pub fn adapter_exists(alias: &str) -> bool {
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    let w = wide(alias);
+    let mut luid = NET_LUID_LH::default();
+    unsafe { ConvertInterfaceAliasToLuid(PCWSTR(w.as_ptr()), &mut luid) }.is_ok()
+}
+
+/// Маршрут подсети в адаптер `alias` (без шлюза — как маршруты самого перехвата) — поставить или снять. Только в
+/// памяти Windows: исчезает вместе с адаптером (Shuntway или Xray завершились) и при перезагрузке. Уже есть при
+/// добавлении / нет при снятии — не ошибка.
+pub fn route(alias: &str, ip: std::net::IpAddr, bits: u8, add: bool) -> Result<(), String> {
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS};
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceAliasToLuid, CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+    };
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR_IN, SOCKADDR_IN6};
+    let w = wide(alias);
+    let mut luid = NET_LUID_LH::default();
+    unsafe { ConvertInterfaceAliasToLuid(PCWSTR(w.as_ptr()), &mut luid) }
+        .ok()
+        .map_err(|e| tf!("no adapter {alias}: {e}", "нет адаптера {alias}: {e}"))?;
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    row.InterfaceLuid = luid;
+    match ip {
+        std::net::IpAddr::V4(a) => {
+            row.DestinationPrefix.Prefix.Ipv4 = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_addr: IN_ADDR { S_un: IN_ADDR_0 { S_addr: u32::from_ne_bytes(a.octets()) } },
+                ..Default::default()
+            };
+            row.NextHop.Ipv4 = SOCKADDR_IN { sin_family: AF_INET, ..Default::default() };
+        }
+        std::net::IpAddr::V6(a) => {
+            row.DestinationPrefix.Prefix.Ipv6 = SOCKADDR_IN6 { sin6_family: AF_INET6, sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: a.octets() } }, ..Default::default() };
+            row.NextHop.Ipv6 = SOCKADDR_IN6 { sin6_family: AF_INET6, ..Default::default() };
+        }
+    }
+    row.DestinationPrefix.PrefixLength = bits;
+    let r = unsafe { if add { CreateIpForwardEntry2(&row) } else { DeleteIpForwardEntry2(&row) } };
+    if r.is_ok() || (add && r == ERROR_OBJECT_ALREADY_EXISTS) || (!add && r == ERROR_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err(tf!("route {ip}/{bits}: {}", "маршрут {ip}/{bits}: {}", r.to_hresult().message()))
+    }
+}
+
+/// Строка из `HKLM\<key>` (REG_SZ); нет — None. Только чтение.
+pub fn reg_string(key: &str, name: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let key = wide(key);
+    let name = wide(name);
+    let mut buf = [0u16; 256];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), PCWSTR(name.as_ptr()), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size)) };
+    if r.is_err() {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n])).filter(|s| !s.is_empty())
+}
+
 /// Текст в буфер обмена.
 pub fn set_clipboard(text: &str) -> Result<(), String> {
     use windows::Win32::Foundation::HANDLE;
@@ -179,5 +403,15 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         })();
         let _ = CloseClipboard();
         r
+    }
+}
+
+#[cfg(test)]
+mod ipv6_tests {
+    /// Только смотрит маршрут — не падает и не шлёт пакетов. Значение зависит от сети компьютера.
+    #[test]
+    fn ipv6_internet_runs() {
+        println!("ipv6_internet = {}", super::ipv6_internet());
+        println!("dns_servers = {:?}", super::dns_servers());
     }
 }

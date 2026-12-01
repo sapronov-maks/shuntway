@@ -9,9 +9,9 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
-use shuntway::app::App;
+use shuntway::app::{sub_title, App};
 use shuntway::model::*;
-use shuntway::{check, core, countries, import, paths, procs, selfupdate, t, tf, updater, winsys, xrayconf};
+use shuntway::{check, core, countries, import, paths, procs, selfupdate, subscription, t, tf, updater, winsys, xrayconf};
 
 slint::include_modules!();
 
@@ -62,7 +62,10 @@ enum Ctx {
     Program { edit: Option<usize> },
     Site { edit: Option<usize> },
     DeleteGroup(String),
+    DeleteSub(String),
     DeleteProxy(String),
+    SubSettings(String),
+    GroupSettings(String),
     Import(std::path::PathBuf),
     FirewallOn,
 }
@@ -90,7 +93,12 @@ struct Ui {
     targets_ports: bool,
     targets_direct: bool,
     checking: HashSet<String>,
+    group_checking: HashSet<String>,
+    sub_updating: HashSet<String>,
+    se_via_ports: Vec<u16>,
     picker: Picker,
+    /// Отложенный режим (пока Shuntway включён): применяется кнопкой «Переключить».
+    pending_mode: Option<Mode>,
     refresh_pending: bool,
     /// Логика занята — повтор `refresh` уже назначен (второй не заводим).
     refresh_retry: bool,
@@ -108,6 +116,8 @@ thread_local! {
     static TRAY_KEY: RefCell<String> = const { RefCell::new(String::new()) };
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
     static PICK_TIMER: slint::Timer = slint::Timer::default();
+    static SUBS_TIMER: slint::Timer = slint::Timer::default();
+    static AUTO_TIMER: slint::Timer = slint::Timer::default();
 }
 
 fn with_win(f: impl FnOnce(&AppWindow)) {
@@ -178,6 +188,15 @@ fn run_bg<F>(f: F, dialog: bool)
 where
     F: FnOnce(&mut App) -> Result<String, String> + Send + 'static,
 {
+    run_bg_after(f, dialog, || {});
+}
+
+/// Как `run_bg`, но после успешного выполнения вызывает `on_ok` в потоке окна (после `refresh`).
+fn run_bg_after<F, A>(f: F, dialog: bool, on_ok: A)
+where
+    F: FnOnce(&mut App) -> Result<String, String> + Send + 'static,
+    A: FnOnce() + Send + 'static,
+{
     std::thread::spawn(move || {
         let r = {
             let mut a = app();
@@ -188,6 +207,7 @@ where
             r
         };
         let _ = slint::invoke_from_event_loop(move || {
+            let ok = r.is_ok();
             match r {
                 Ok(m) => {
                     if dialog {
@@ -204,8 +224,22 @@ where
                 }
             }
             refresh();
+            if ok {
+                on_ok();
+            }
         });
     });
+}
+
+fn after_target_selected(target: Option<&Target>) {
+    schedule_autos();
+    if let Some(Target::Proxy(id)) = target {
+        if let Some(gid) = id.strip_prefix(subscription::AUTO_PREFIX) {
+            if app().auto_needs_check(gid) {
+                check_group_ui(gid.to_string(), false, false);
+            }
+        }
+    }
 }
 
 fn show_message(text: String, bad: bool) {
@@ -268,7 +302,7 @@ fn target_label(a: &App, t: &Target) -> (String, String) {
     match t {
         Target::Direct => (t!("Direct", "Напрямую").into(), String::new()),
         Target::Proxy(id) => match a.proxy_label(id) {
-            Some(l) => (l, a.s.group_of(id).map(|g| g.name.clone()).unwrap_or_default()),
+            Some(l) => (l, a.s.group_of(id).or_else(|| a.s.auto_group(id)).map(|g| g.name.clone()).unwrap_or_default()),
             None => (t!("Block", "Блок").into(), t!("proxy deleted", "прокси удалён").into()),
         },
         Target::Port(n) => {
@@ -282,6 +316,9 @@ fn target_label(a: &App, t: &Target) -> (String, String) {
 }
 
 fn proxy_hint(p: &Proxy) -> String {
+    if p.gone {
+        return t!("gone from subscription", "нет в подписке").into();
+    }
     match &p.check {
         Some(c) if c.ok => tf!("{} · {} ms", "{} · {} мс", p.kind.type_name(), c.ms),
         Some(_) => tf!("{} · not responding", "{} · не отвечает", p.kind.type_name()),
@@ -289,10 +326,38 @@ fn proxy_hint(p: &Proxy) -> String {
     }
 }
 
+/// Название особой строки-группы «Назначенные» в левой панели.
+const ASSIGNED_ID: &str = "__assigned";
+
 fn targets(a: &App, ports: bool, direct: bool, search: &str) -> Vec<TargetRow> {
     let q = search.trim().to_lowercase();
     let hit = |l: &str, h: &str| q.is_empty() || l.to_lowercase().contains(&q) || h.to_lowercase().contains(&q);
-    let row = |kind: i32, key: String, label: String, hint: String| TargetRow { kind, key: ss(key), label: ss(label), hint: ss(hint) };
+    let row = |kind: i32, level: i32, key: String, label: String, hint: String| TargetRow {
+        kind,
+        level,
+        key: ss(key),
+        label: ss(label),
+        hint: ss(hint),
+    };
+    let group_rows = |g: &Group, lvl: i32| -> Vec<TargetRow> {
+        let mut rows: Vec<TargetRow> = Vec::new();
+        let auto = subscription::auto_id(&g.id);
+        if a.s.auto_group(&auto).is_some() {
+            let l = t!("Auto — best server", "Авто — лучший сервер");
+            let h = t!("Shuntway picks by checks", "Shuntway выбирает по проверкам");
+            if hit(l, h) {
+                rows.push(row(3, lvl, format!("proxy:{auto}"), l.into(), h.into()));
+            }
+        }
+        rows.extend(
+            g.proxies
+                .iter()
+                .map(|p| (p, a.proxy_label(&p.id).unwrap_or_default(), proxy_hint(p)))
+                .filter(|(_, l, h)| hit(l, h))
+                .map(|(p, l, h)| row(3, lvl, format!("proxy:{}", p.id), l, h)),
+        );
+        rows
+    };
     let mut v = Vec::new();
     if ports && !a.s.ports.is_empty() {
         let mut rows = Vec::new();
@@ -301,30 +366,87 @@ fn targets(a: &App, ports: bool, direct: bool, search: &str) -> Vec<TargetRow> {
             let label = if p.name.is_empty() { p.port.to_string() } else { format!("{} · {}", p.port, p.name) };
             let hint = format!("→ {l}");
             if hit(&label, &hint) {
-                rows.push(row(1, format!("port:{}", p.port), label, hint));
+                rows.push(row(1, 0, format!("port:{}", p.port), label, hint));
             }
         }
         if !rows.is_empty() {
-            v.push(row(0, String::new(), t!("LIKE PORT", "КАК ПОРТ").into(), String::new()));
+            v.push(row(0, 0, String::new(), t!("LIKE PORT", "КАК ПОРТ").into(), String::new()));
             v.extend(rows);
         }
     }
     let direct_lbl = t!("Direct", "Напрямую");
     let direct_hint = t!("bypass VPN", "мимо VPN");
     if direct && hit(direct_lbl, direct_hint) {
-        v.push(row(2, "direct".into(), direct_lbl.into(), direct_hint.into()));
+        v.push(row(2, 0, "direct".into(), direct_lbl.into(), direct_hint.into()));
     }
-    for g in &a.s.groups {
-        let rows: Vec<TargetRow> = g
-            .proxies
-            .iter()
-            .map(|p| (p, a.proxy_label(&p.id).unwrap_or_default(), proxy_hint(p)))
-            .filter(|(_, l, h)| hit(l, h))
-            .map(|(p, l, h)| row(3, format!("proxy:{}", p.id), l, h))
-            .collect();
+    for g in a.s.groups.iter().filter(|g| g.sub.is_empty()) {
+        let rows = group_rows(g, 0);
         if !rows.is_empty() {
-            v.push(row(0, String::new(), g.name.to_uppercase(), String::new()));
+            v.push(row(0, 0, String::new(), g.name.to_uppercase(), String::new()));
             v.extend(rows);
+        }
+    }
+    for sub in &a.s.subs {
+        let sub_groups: Vec<&Group> = a.s.groups.iter().filter(|g| g.sub == sub.id).collect();
+        if sub_groups.is_empty() {
+            continue;
+        }
+        let mut sub_rows = Vec::new();
+        if sub.layout.is_empty() {
+            for g in &sub_groups {
+                let rows = group_rows(g, 1);
+                if !rows.is_empty() {
+                    sub_rows.push(row(0, 1, String::new(), g.name.clone(), String::new()));
+                    sub_rows.extend(rows);
+                }
+            }
+        } else {
+            let mut used = HashSet::new();
+            let mut in_header = false;
+            let mut pending_header: Option<String> = None;
+            for item in &sub.layout {
+                if item.header {
+                    in_header = true;
+                    let own = sub_groups.iter().find(|g| g.section == item.name);
+                    let own_rows = own
+                        .map(|g| {
+                            used.insert(g.id.as_str());
+                            group_rows(g, 1)
+                        })
+                        .unwrap_or_default();
+                    if !own_rows.is_empty() {
+                        pending_header = None;
+                        sub_rows.push(row(0, 1, String::new(), item.name.clone(), String::new()));
+                        sub_rows.extend(own_rows);
+                    } else {
+                        pending_header = Some(item.name.clone());
+                    }
+                } else if let Some(g) = sub_groups.iter().find(|g| g.section == item.name) {
+                    used.insert(g.id.as_str());
+                    let lvl = if in_header { 2 } else { 1 };
+                    let rows = group_rows(g, lvl);
+                    if !rows.is_empty() {
+                        if let Some(h) = pending_header.take() {
+                            sub_rows.push(row(0, 1, String::new(), h, String::new()));
+                        }
+                        sub_rows.push(row(0, lvl, String::new(), g.name.clone(), String::new()));
+                        sub_rows.extend(rows);
+                    }
+                }
+            }
+            for g in &sub_groups {
+                if !used.contains(g.id.as_str()) {
+                    let rows = group_rows(g, 1);
+                    if !rows.is_empty() {
+                        sub_rows.push(row(0, 1, String::new(), g.name.clone(), String::new()));
+                        sub_rows.extend(rows);
+                    }
+                }
+            }
+        }
+        if !sub_rows.is_empty() {
+            v.push(row(0, 0, String::new(), sub_title(sub).to_uppercase(), String::new()));
+            v.extend(sub_rows);
         }
     }
     v
@@ -394,77 +516,600 @@ fn proxy_state(p: &Proxy) -> i32 {
     }
 }
 
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn local_offset_secs() -> i64 {
+    use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
+    let (loc, utc) = unsafe { (GetLocalTime(), GetSystemTime()) };
+    let to_secs = |t: windows::Win32::Foundation::SYSTEMTIME| {
+        days_from_civil(t.wYear as i64, t.wMonth as i64, t.wDay as i64) * 86400
+            + t.wHour as i64 * 3600
+            + t.wMinute as i64 * 60
+            + t.wSecond as i64
+    };
+    to_secs(loc) - to_secs(utc)
+}
+
+fn local_parts(ts: u64) -> (i64, u32, u32, u32, u32) {
+    let s = ts as i64 + local_offset_secs();
+    let days = s.div_euclid(86400);
+    let rem = s.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+}
+
+fn fmt_date(ts: u64) -> String {
+    let (y, m, d, _, _) = local_parts(ts);
+    format!("{d:02}.{m:02}.{y:04}")
+}
+
+fn fmt_datetime_short(ts: u64) -> String {
+    let (_, m, d, hh, mm) = local_parts(ts);
+    format!("{d:02}.{m:02} {hh:02}:{mm:02}")
+}
+
+fn fmt_time_hm(ts: u64) -> String {
+    let (_, _, _, hh, mm) = local_parts(ts);
+    format!("{hh:02}:{mm:02}")
+}
+
+fn fmt_bytes(n: u64) -> String {
+    let units = [t!("B", "Б"), t!("KB", "КБ"), t!("MB", "МБ"), t!("GB", "ГБ"), t!("TB", "ТБ")];
+    let ru = shuntway::i18n::ru();
+    let mut v = n as f64;
+    let mut idx = 0;
+    while v >= 1024.0 && idx + 1 < units.len() {
+        v /= 1024.0;
+        idx += 1;
+    }
+    let unit = units[idx];
+    if idx == 0 {
+        return format!("{n} {unit}");
+    }
+    let mut s = format!("{v:.1}");
+    if s.ends_with(".0") {
+        s.truncate(s.len() - 2);
+    }
+    if ru {
+        s = s.replace('.', ",");
+    }
+    format!("{s} {unit}")
+}
+
+fn sub_traffic_text(info: &subscription::Info) -> String {
+    let used = info.upload.saturating_add(info.download);
+    if info.total > 0 {
+        tf!("traffic {} of {}", "трафик {} из {}", fmt_bytes(used), fmt_bytes(info.total))
+    } else {
+        tf!("traffic {} (unlimited)", "трафик {} (без лимита)", fmt_bytes(used))
+    }
+}
+
+fn compute_switch(w: &AppWindow, a: &App, pending_mode: Option<Mode>) -> (Option<Mode>, Option<String>) {
+    if !a.s.enabled || a.failure.is_some() {
+        return (None, None);
+    }
+    let mode_change = pending_mode.filter(|&m| m != a.s.mode);
+    let eff_mode = pending_mode.unwrap_or(a.s.mode);
+    let vpn_change = if eff_mode.uses_vpn() {
+        let sel = w.get_selected_proxy();
+        let sel = sel.as_str();
+        let live = !sel.is_empty() && (a.s.proxy(sel).is_some_and(|p| !p.gone) || a.s.auto_group(sel).is_some());
+        if live && a.s.vpn.as_deref() != Some(sel) {
+            Some(sel.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (mode_change, vpn_change)
+}
+
+fn update_switch_ui(w: &AppWindow, a: &App) {
+    let pending_mode = if !a.s.enabled || a.failure.is_some() {
+        UI.with(|u| {
+            u.borrow_mut().pending_mode = None;
+        });
+        None
+    } else {
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            if u.pending_mode == Some(a.s.mode) {
+                u.pending_mode = None;
+            }
+            u.pending_mode
+        })
+    };
+    let (m, v) = compute_switch(w, a, pending_mode);
+    let eff = pending_mode.unwrap_or(a.s.mode);
+    let mode_index = Mode::ALL.iter().position(|x| *x == eff).unwrap_or(2) as i32;
+    w.set_mode(mode_index);
+    w.set_switch_pending(m.is_some() || v.is_some());
+}
+
+fn build_sidebar_rows(a: &App) -> Vec<SidebarRow> {
+    let mut rows = vec![SidebarRow {
+        kind: 3,
+        id: ss(ASSIGNED_ID),
+        fold_key: ss(""),
+        name: ss(t!("Assigned", "Назначенные")),
+        count: a.assigned().len() as i32,
+        sub: false,
+        level: 0,
+        open: false,
+    }];
+    for g in a.s.groups.iter().filter(|g| g.sub.is_empty()) {
+        rows.push(SidebarRow {
+            kind: 0,
+            id: ss(&g.id),
+            fold_key: ss(""),
+            name: ss(&g.name),
+            count: g.proxies.len() as i32,
+            sub: false,
+            level: 0,
+            open: false,
+        });
+    }
+    for sub in &a.s.subs {
+        let sub_groups: Vec<&Group> = a.s.groups.iter().filter(|g| g.sub == sub.id).collect();
+        let sub_key = format!("sub:{}", sub.id);
+        let sub_open = a.s.view.open(&sub_key);
+        rows.push(SidebarRow {
+            kind: 1,
+            id: ss(&sub.id),
+            fold_key: ss(&sub_key),
+            name: ss(sub_title(sub)),
+            count: sub_groups.len() as i32,
+            sub: true,
+            level: 0,
+            open: sub_open,
+        });
+        if !sub_open {
+            continue;
+        }
+        if sub.layout.is_empty() {
+            for g in &sub_groups {
+                rows.push(SidebarRow {
+                    kind: 0,
+                    id: ss(&g.id),
+                    fold_key: ss(""),
+                    name: ss(&g.name),
+                    count: g.proxies.len() as i32,
+                    sub: true,
+                    level: 1,
+                    open: false,
+                });
+            }
+        } else {
+            let mut used = HashSet::new();
+            let mut hdr_open: Option<bool> = None;
+            for (i, item) in sub.layout.iter().enumerate() {
+                if item.header {
+                    let own = sub_groups.iter().find(|g| g.section == item.name);
+                    let has_groups = sub.layout[i + 1..]
+                        .iter()
+                        .take_while(|x| !x.header)
+                        .any(|x| sub_groups.iter().any(|g| g.section == x.name));
+                    if has_groups || own.is_some() {
+                        let key = format!("hdr:{}:{}", sub.id, item.name);
+                        let open = a.s.view.open(&key);
+                        if let Some(g) = own {
+                            used.insert(g.id.as_str());
+                        }
+                        rows.push(SidebarRow {
+                            kind: 2,
+                            // Заголовок со своими серверами — ещё и группа: id группы (пусто — только заголовок).
+                            id: ss(own.map(|g| g.id.as_str()).unwrap_or("")),
+                            fold_key: ss(&key),
+                            name: ss(&item.name),
+                            count: own.map(|g| g.proxies.len() as i32).unwrap_or(-1),
+                            sub: true,
+                            level: 1,
+                            open,
+                        });
+                        hdr_open = Some(open);
+                    } else {
+                        hdr_open = Some(false);
+                    }
+                } else if let Some(g) = sub_groups.iter().find(|g| g.section == item.name) {
+                    used.insert(g.id.as_str());
+                    if hdr_open.unwrap_or(true) {
+                        let lvl = if hdr_open.is_some() { 2 } else { 1 };
+                        rows.push(SidebarRow {
+                            kind: 0,
+                            id: ss(&g.id),
+                            fold_key: ss(""),
+                            name: ss(&g.name),
+                            count: g.proxies.len() as i32,
+                            sub: true,
+                            level: lvl,
+                            open: false,
+                        });
+                    }
+                }
+            }
+            for g in &sub_groups {
+                if !used.contains(g.id.as_str()) {
+                    rows.push(SidebarRow {
+                        kind: 0,
+                        id: ss(&g.id),
+                        fold_key: ss(""),
+                        name: ss(&g.name),
+                        count: g.proxies.len() as i32,
+                        sub: true,
+                        level: 1,
+                        open: false,
+                    });
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn fill_sub_page(w: &AppWindow, a: &App, sub: &subscription::Subscription, sub_updating: &HashSet<String>) {
+    let groups_n = a.s.groups.iter().filter(|g| g.sub == sub.id).count();
+    let proxies_n: usize = a.s.groups.iter().filter(|g| g.sub == sub.id).map(|g| g.proxies.len()).sum();
+    let updating = sub_updating.contains(&sub.id);
+    let mut parts = vec![tf!("{groups_n} groups · {proxies_n} proxies", "групп: {groups_n} · прокси: {proxies_n}")];
+    if sub.info.expire > 0 {
+        parts.push(tf!("until {}", "до {}", fmt_date(sub.info.expire)));
+    } else {
+        parts.push(t!("never expires", "бессрочно").into());
+    }
+    parts.push(sub_traffic_text(&sub.info));
+    if updating {
+        parts.push(t!("Updating…", "Обновляется…").into());
+    } else if sub.updated > 0 {
+        parts.push(tf!("updated {}", "обновлено {}", fmt_datetime_short(sub.updated)));
+    } else {
+        parts.push(t!("not updated yet", "ещё не обновлялась").into());
+    }
+    w.set_sp_title(ss(sub_title(sub)));
+    w.set_sp_info(ss(parts.join(" · ")));
+    w.set_sp_error(ss(if sub.error.is_empty() {
+        String::new()
+    } else {
+        tf!("Update failed: {}", "Не обновилась: {}", sub.error)
+    }));
+    w.set_sp_announce(ss(&sub.info.announce));
+    w.set_sp_support_url(ss(&sub.info.support_url));
+    w.set_sp_updating(updating);
+    w.set_sp_has_groups(a.s.groups.iter().any(|g| g.sub == sub.id));
+    let items: Vec<SubLayoutRow> = if !sub.layout.is_empty() {
+        sub.layout
+            .iter()
+            .map(|it| {
+                let grp = a.s.groups.iter().find(|g| g.sub == sub.id && g.section == it.name);
+                SubLayoutRow {
+                    name: ss(&it.name),
+                    header: it.header,
+                    enabled: !sub.off.contains(&it.name),
+                    group_id: ss(grp.map(|g| g.id.as_str()).unwrap_or("")),
+                    auto: grp.is_some_and(|g| g.auto),
+                }
+            })
+            .collect()
+    } else {
+        sub.sections
+            .iter()
+            .map(|s| {
+                let grp = a.s.groups.iter().find(|g| g.sub == sub.id && g.section == *s);
+                SubLayoutRow {
+                    name: ss(s),
+                    header: false,
+                    enabled: !sub.off.contains(s),
+                    group_id: ss(grp.map(|g| g.id.as_str()).unwrap_or("")),
+                    auto: grp.is_some_and(|g| g.auto),
+                }
+            })
+            .collect()
+    };
+    sync_rows(w.get_sp_items(), items, |m| w.set_sp_items(m));
+}
+
+fn auto_proxy_row(a: &App, g: &Group, auto_id: &str, addr: &str, used_by: String, vpn_live: bool) -> ProxyRow {
+    let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(auto_id.to_string()));
+    let (ps, ph) = port.map(|x| port_state(a, x)).unwrap_or((0, String::new()));
+    let pick_ping = match g.auto_pick() {
+        Some(pick) => {
+            let lbl = a.proxy_label(&pick.id).unwrap_or_default();
+            match &pick.check {
+                Some(c) if c.ok => tf!("→ {lbl} · {} ms", "→ {lbl} · {} мс", c.ms),
+                _ => format!("→ {lbl}"),
+            }
+        }
+        None => String::new(),
+    };
+    ProxyRow {
+        id: ss(auto_id),
+        kind: 1,
+        addr: ss(addr),
+        exit_ip: ss(""),
+        r#type: ss(t!("Auto", "Авто")),
+        country: ss(""),
+        ping: ss(pick_ping),
+        ping_hint: ss(t!("Shuntway picks by checks", "Shuntway выбирает по проверкам")),
+        state: 0,
+        port: ss(port.map(|x| x.port.to_string()).unwrap_or_default()),
+        port_state: ps,
+        port_hint: ss(ph),
+        active: vpn_live && a.s.vpn.as_deref() == Some(auto_id),
+        auto_pick: false,
+        used_by: ss(used_by),
+        copy_hint: ss(if port.is_some() { t!("Copy port address", "Копировать адрес порта") } else { t!("Assign a port first", "Сначала выдайте порт") }),
+        checking: false,
+    }
+}
+
+fn server_proxy_row(
+    a: &App,
+    g: &Group,
+    p: &Proxy,
+    auto_pick: bool,
+    used_by: String,
+    vpn_live: bool,
+    checking: &HashSet<String>,
+) -> ProxyRow {
+    let base_addr = a.proxy_label(&p.id).unwrap_or_default();
+    let addr = if p.gone {
+        format!("{base_addr}{}", t!(" — gone from subscription", " — нет в подписке"))
+    } else {
+        base_addr
+    };
+    let c = p.check.clone().unwrap_or_default();
+    let ctry = country(&c.country);
+    let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(p.id.clone()));
+    let (ps, ph) = port.map(|x| port_state(a, x)).unwrap_or((0, String::new()));
+    let st = proxy_state(p);
+    let kind = if p.gone { 3 } else if !g.sub.is_empty() { 2 } else { 0 };
+    ProxyRow {
+        id: ss(&p.id),
+        kind,
+        addr: ss(addr),
+        exit_ip: ss(&c.exit_ip),
+        r#type: ss(p.kind.type_name()),
+        country: ss(ctry),
+        ping: ss(match st {
+            1 => tf!("{} ms", "{} мс", c.ms),
+            2 => a.check_errors.get(&p.id).cloned().unwrap_or_else(|| t!("not responding", "не отвечает").into()),
+            _ => String::new(),
+        }),
+        ping_hint: ss(if st == 1 && c.light {
+            t!("Light check: connection to the server only", "Лёгкая проверка: только подключение к серверу").into()
+        } else if st == 1 && !c.colo.is_empty() {
+            tf!("Cloudflare data center: {} — nearest to the proxy", "Дата-центр Cloudflare: {} — ближайший к прокси", c.colo)
+        } else {
+            String::new()
+        }),
+        state: st,
+        port: ss(port.map(|x| x.port.to_string()).unwrap_or_default()),
+        port_state: ps,
+        port_hint: ss(ph),
+        active: vpn_live && a.s.vpn.as_deref() == Some(p.id.as_str()),
+        auto_pick,
+        used_by: ss(used_by),
+        copy_hint: ss(if port.is_some() {
+            t!("Copy port address", "Копировать адрес порта")
+        } else if p.kind.url().is_some() {
+            t!("Copy proxy with credentials", "Копировать прокси с логином и паролем")
+        } else {
+            t!("Assign a port first", "Сначала выдайте порт")
+        }),
+        checking: checking.contains(&p.id),
+    }
+}
+
 fn fill(w: &AppWindow, a: &App) {
-    let mode_index = Mode::ALL.iter().position(|m| *m == a.s.mode).unwrap_or(2) as i32;
     w.set_enabled(a.s.enabled);
     w.set_failed(a.s.enabled && a.failure.is_some());
-    w.set_mode(mode_index);
+    update_switch_ui(w, a);
+    let sw = if a.s.view.sidebar == 0 { 280.0 } else { (a.s.view.sidebar as f32).clamp(220.0, 420.0) };
+    w.set_sidebar_width(sw);
 
     // Выходы
-    let groups: Vec<GroupRow> = a.s.groups.iter().map(|g| GroupRow { id: ss(&g.id), name: ss(&g.name), count: g.proxies.len() as i32 }).collect();
-    let gi = (w.get_current_group().max(0) as usize).min(a.s.groups.len().saturating_sub(1));
-    w.set_current_group(gi as i32);
+    let groups: Vec<GroupRow> = a.s.groups.iter().map(|g| GroupRow { id: ss(&g.id), name: ss(&g.name), count: g.proxies.len() as i32, sub: !g.sub.is_empty() }).collect();
     sync_rows(w.get_groups(), groups, |m| w.set_groups(m));
+    sync_rows(w.get_sidebar_rows(), build_sidebar_rows(a), |m| w.set_sidebar_rows(m));
+
     let checking = UI.with(|u| u.borrow().checking.clone());
-    if let Some(g) = a.s.groups.get(gi) {
-        w.set_group_title(ss(&g.name));
+    let sub_updating = UI.with(|u| u.borrow().sub_updating.clone());
+    let cur_sub_id = w.get_current_sub_id().to_string();
+    let cur_sub = if cur_sub_id.is_empty() { None } else { a.s.subs.iter().find(|s| s.id == cur_sub_id) };
+    if let Some(sub) = cur_sub {
+        w.set_current_group_id(ss(""));
+        w.set_group_is_assigned(false);
+        w.set_group_auto(false);
+        fill_sub_page(w, a, sub, &sub_updating);
+    } else {
+        w.set_current_sub_id(ss(""));
+        let cur_gid = w.get_current_group_id().to_string();
+        if cur_gid == ASSIGNED_ID {
+            w.set_current_group_id(ss(ASSIGNED_ID));
+            w.set_group_title(ss(t!("Assigned", "Назначенные")));
+            w.set_group_is_sub(false);
+            w.set_group_is_assigned(true);
+            w.set_group_auto(false);
+            w.set_sub_updating(false);
+            w.set_sub_note(ss(""));
+            w.set_sub_note_error(ss(""));
+            w.set_auto_note(ss(""));
+            let q = w.get_search().to_lowercase();
+            let filter = w.get_filter();
+            let vpn_live = a.s.mode.uses_vpn();
+            let mut all_rows = Vec::new();
+            let mut n_ok = 0;
+            let mut n_bad = 0;
+            for (id, places) in a.assigned() {
+                let used_by = places.join(", ");
+                if let Some(g) = a.s.auto_group(&id) {
+                    let addr = tf!("Auto \"{}\"", "Авто «{}»", g.name);
+                    all_rows.push((auto_proxy_row(a, g, &id, &addr, used_by, vpn_live), String::new()));
+                } else if let Some(g) = a.s.group_of(&id) {
+                    if let Some(p) = g.proxies.iter().find(|p| p.id == id) {
+                        let auto_pick = g.auto && g.auto_pick().is_some_and(|x| x.id == p.id);
+                        let row = server_proxy_row(a, g, p, auto_pick, used_by, vpn_live, &checking);
+                        if row.state == 1 {
+                            n_ok += 1;
+                        } else if row.state == 2 {
+                            n_bad += 1;
+                        }
+                        all_rows.push((row, p.kind.endpoint()));
+                    }
+                }
+            }
+            w.set_count_all(all_rows.len() as i32);
+            w.set_count_ok(n_ok);
+            w.set_count_bad(n_bad);
+            let rows: Vec<ProxyRow> = all_rows
+                .into_iter()
+                .filter(|(r, _)| match filter {
+                    1 => r.state == 1,
+                    2 => r.state == 2,
+                    _ => true,
+                })
+                .filter(|(r, ep)| {
+                    q.is_empty()
+                        || [r.addr.as_str(), r.used_by.as_str(), r.exit_ip.as_str(), r.country.as_str(), ep.as_str()]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&q))
+                })
+                .map(|(r, _)| r)
+                .collect();
+            sync_rows(w.get_proxies(), rows, |m| w.set_proxies(m));
+        } else {
+        w.set_group_is_assigned(false);
+        let selected_group = if cur_gid.is_empty() {
+            a.s.groups.first()
+        } else {
+            a.s.groups.iter().find(|g| g.id == cur_gid).or_else(|| a.s.groups.first())
+        };
+        if let Some(g) = selected_group {
+            w.set_current_group_id(ss(&g.id));
+            w.set_group_title(ss(&g.name));
+            w.set_group_auto(g.auto);
+            let sub = if g.sub.is_empty() { None } else { a.s.subs.iter().find(|x| x.id == g.sub) };
+            w.set_group_is_sub(sub.is_some());
+        if let Some(sub) = sub {
+            let updating = sub_updating.contains(&sub.id);
+            w.set_sub_updating(updating);
+            let mut parts = vec![tf!("Subscription \"{}\"", "Подписка «{}»", sub_title(sub))];
+            if sub.info.expire > 0 {
+                parts.push(tf!("until {}", "до {}", fmt_date(sub.info.expire)));
+            }
+            parts.push(sub_traffic_text(&sub.info));
+            if updating {
+                parts.push(t!("Updating…", "Обновляется…").into());
+            } else if sub.updated > 0 {
+                parts.push(tf!("updated {}", "обновлено {}", fmt_datetime_short(sub.updated)));
+            } else {
+                parts.push(t!("not updated yet", "ещё не обновлялась").into());
+            }
+            if !g.same_as.is_empty() {
+                parts.push(tf!("same servers as \"{}\"", "те же серверы, что в «{}»", g.same_as));
+            }
+            w.set_sub_note(ss(parts.join(" · ")));
+            w.set_sub_note_error(ss(if sub.error.is_empty() {
+                String::new()
+            } else {
+                tf!("Update failed: {}", "Не обновилась: {}", sub.error)
+            }));
+        } else {
+            w.set_sub_updating(false);
+            w.set_sub_note(ss(""));
+            w.set_sub_note_error(ss(""));
+        }
+        let auto_note = if g.auto {
+            let pick_lbl = g.auto_pick().and_then(|p| a.proxy_label(&p.id)).unwrap_or_else(|| "—".into());
+            if g.autosel.every == 0 {
+                tf!("Auto: no background check · now {pick_lbl}", "Авто: без фоновой проверки · сейчас {pick_lbl}")
+            } else {
+                let mode_str = if g.autosel.light { t!("light", "лёгкая") } else { t!("full", "полная") };
+                tf!(
+                    "Auto: check every {} min, {mode_str} · now {pick_lbl}",
+                    "Авто: проверка раз в {} мин, {mode_str} · сейчас {pick_lbl}",
+                    g.autosel.every
+                )
+            }
+        } else {
+            String::new()
+        };
+        w.set_auto_note(ss(auto_note));
         let q = w.get_search().to_lowercase();
         let filter = w.get_filter();
         w.set_count_all(g.proxies.len() as i32);
         w.set_count_ok(g.proxies.iter().filter(|p| proxy_state(p) == 1).count() as i32);
         w.set_count_bad(g.proxies.iter().filter(|p| proxy_state(p) == 2).count() as i32);
         let vpn_live = a.s.mode.uses_vpn();
-        let rows: Vec<ProxyRow> = g
-            .proxies
-            .iter()
-            .filter(|p| match filter {
-                1 => proxy_state(p) == 1,
-                2 => proxy_state(p) == 2,
-                _ => true,
-            })
-            .filter_map(|p| {
-                let addr = a.proxy_label(&p.id).unwrap_or_default();
-                let c = p.check.clone().unwrap_or_default();
-                let ctry = country(&c.country);
-                if !q.is_empty() && ![&addr, &c.exit_ip, &ctry, &p.kind.endpoint()].iter().any(|s| s.to_lowercase().contains(&q)) {
-                    return None;
-                }
-                let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(p.id.clone()));
-                let (ps, ph) = port.map(|x| port_state(a, x)).unwrap_or((0, String::new()));
-                let st = proxy_state(p);
-                Some(ProxyRow {
-                    id: ss(&p.id),
-                    addr: ss(addr),
-                    exit_ip: ss(&c.exit_ip),
-                    r#type: ss(p.kind.type_name()),
-                    country: ss(ctry),
-                    ping: ss(match st {
-                        1 => tf!("{} ms", "{} мс", c.ms),
-                        2 => a.check_errors.get(&p.id).cloned().unwrap_or_else(|| t!("not responding", "не отвечает").into()),
-                        _ => String::new(),
-                    }),
-                    ping_hint: ss(if st == 1 && !c.colo.is_empty() {
-                        tf!("Cloudflare data center: {} — nearest to the proxy", "Дата-центр Cloudflare: {} — ближайший к прокси", c.colo)
-                    } else {
-                        String::new()
-                    }),
-                    state: st,
-                    port: ss(port.map(|x| x.port.to_string()).unwrap_or_default()),
-                    port_state: ps,
-                    port_hint: ss(ph),
-                    active: vpn_live && a.s.vpn.as_deref() == Some(p.id.as_str()),
-                    copy_hint: ss(if port.is_some() { t!("Copy port address", "Копировать адрес порта") } else { t!("Copy proxy with credentials", "Копировать прокси с логином и паролем") }),
-                    checking: checking.contains(&p.id),
+        let mut rows: Vec<ProxyRow> = Vec::new();
+        let auto = subscription::auto_id(&g.id);
+        let has_auto = a.s.auto_group(&auto).is_some();
+        let auto_pick_id = if has_auto { g.auto_pick().map(|p| p.id.as_str()) } else { None };
+        if filter == 0 && has_auto {
+            let auto_addr = t!("Auto — best server", "Авто — лучший сервер");
+            let auto_type = t!("Auto", "Авто");
+            if q.is_empty() || auto_addr.to_lowercase().contains(&q) || auto_type.to_lowercase().contains(&q) {
+                rows.push(auto_proxy_row(a, g, &auto, auto_addr, String::new(), vpn_live));
+            }
+        }
+        rows.extend(
+            g.proxies
+                .iter()
+                .filter(|p| match filter {
+                    1 => proxy_state(p) == 1,
+                    2 => proxy_state(p) == 2,
+                    _ => true,
                 })
-            })
-            .collect();
+                .filter_map(|p| {
+                    let row = server_proxy_row(a, g, p, auto_pick_id == Some(p.id.as_str()), String::new(), vpn_live, &checking);
+                    if !q.is_empty()
+                        && ![row.addr.as_str(), row.exit_ip.as_str(), row.country.as_str(), p.kind.endpoint().as_str()]
+                            .iter()
+                            .any(|s| s.to_lowercase().contains(&q))
+                    {
+                        return None;
+                    }
+                    Some(row)
+                }),
+        );
         sync_rows(w.get_proxies(), rows, |m| w.set_proxies(m));
     } else {
+        w.set_current_group_id(ss(""));
         w.set_group_title(ss(""));
+        w.set_group_is_sub(false);
+        w.set_group_is_assigned(false);
+        w.set_group_auto(false);
+        w.set_sub_updating(false);
+        w.set_sub_note(ss(""));
+        w.set_sub_note_error(ss(""));
+        w.set_auto_note(ss(""));
         w.set_count_all(0);
         w.set_count_ok(0);
         w.set_count_bad(0);
         sync_rows(w.get_proxies(), vec![], |m| w.set_proxies(m));
+    }
+    }
     }
 
     // Программы
@@ -474,7 +1119,9 @@ fn fill(w: &AppWindow, a: &App) {
         .iter()
         .map(|p| {
             let (t, h) = target_label(a, &p.target);
-            let path = if p.root.is_empty() {
+            let path = if let Some(l) = &p.launch {
+                tf!("shortcut \"{} Shuntway\" · {}", "ярлык «{} Shuntway» · {}", p.name, l.exe)
+            } else if p.root.is_empty() {
                 p.files.join(", ")
             } else if p.files.is_empty() {
                 tf!("{} — entire folder", "{} — вся папка", p.root)
@@ -482,11 +1129,12 @@ fn fill(w: &AppWindow, a: &App) {
                 tf!("{} and {} more files", "{} и ещё файлов: {}", p.root, p.files.len())
             };
             let letter = p.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default();
-            ProgramRow { letter: ss(letter), name: ss(&p.name), path: ss(path), target: ss(t), target_hint: ss(h) }
+            ProgramRow { letter: ss(letter), name: ss(&p.name), path: ss(path), target: ss(t), target_hint: ss(h), launch: p.launch.is_some() }
         })
         .collect();
     sync_rows(w.get_programs(), progs, |m| w.set_programs(m));
-    w.set_programs_note(ss(if a.s.mode.uses_rules() {
+    // Программы с ярлыком работают в любом режиме (как порты) — предупреждение только про перехват.
+    w.set_programs_note(ss(if a.s.mode.uses_rules() || a.s.intercepted().next().is_none() {
         String::new()
     } else {
         tf!("App rules do not apply in \"{}\" mode", "В режиме «{}» правила программ не действуют", a.s.mode.title())
@@ -509,6 +1157,7 @@ fn fill(w: &AppWindow, a: &App) {
         })
         .collect();
     sync_rows(w.get_sites(), sites, |m| w.set_sites(m));
+    w.set_dns_bypass_block(a.s.block_dns_bypass);
     w.set_sites_note(ss(if a.s.mode.uses_sites() {
         String::new()
     } else {
@@ -524,7 +1173,14 @@ fn fill(w: &AppWindow, a: &App) {
             let (st, hint) = port_state(a, p);
             let (proxy, group) = target_label(a, &p.target);
             let exit_ip = match &p.target {
-                Target::Proxy(id) => a.s.proxy(id).and_then(|x| x.check.clone()).filter(|c| c.ok).map(|c| c.exit_ip).unwrap_or_default(),
+                Target::Proxy(id) => a
+                    .s
+                    .proxy(id)
+                    .or_else(|| a.s.auto_group(id).and_then(Group::auto_pick))
+                    .and_then(|x| x.check.as_ref())
+                    .filter(|c| c.ok)
+                    .map(|c| c.exit_ip.clone())
+                    .unwrap_or_default(),
                 _ => String::new(),
             };
             PortRow { addr: ss(format!("{}:{}", p.listen, p.port)), port: p.port as i32, name: ss(&p.name), proxy: ss(proxy), group: ss(group), exit_ip: ss(exit_ip), state: st, hint: ss(hint) }
@@ -616,7 +1272,7 @@ fn update_tray(a: &App) {
             (Some(e), true) => tf!("error: {e}", "ошибка: {e}"),
             (None, true) => a.s.mode.title().to_string(),
         };
-        let status = if a.s.firewall { tf!("protected · {status}", "защита · {status}") } else { status };
+        let status = if a.s.firewall { tf!("permanent protection · {status}", "постоянная защита · {status}") } else { status };
         let status = if upd { tf!("{status} · update available", "{status} · есть обновление") } else { status };
         // Подсказка значка в Windows — до 127 знаков.
         let tip: String = format!("Shuntway — {status}").chars().take(120).collect();
@@ -675,6 +1331,7 @@ fn on_menu_event(id: &str) {
                     a.set_enabled(on)
                 });
             } else if let Some(m) = id.strip_prefix("mode:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| Mode::ALL.get(i).copied()) {
+                UI.with(|u| u.borrow_mut().pending_mode = None);
                 act(move |a| a.set_mode(m));
             }
             // Галочки меню трея переключаются сами — вернуть настоящие после действия.
@@ -686,79 +1343,129 @@ fn on_menu_event(id: &str) {
 
 // ── Проверки
 
-/// «Проверить все»: HTTP и SOCKS5 — напрямую; VLESS и HTTPS — через свой порт, как одиночная проверка (порт есть,
-/// не занят чужим, «Включено» без ошибки и не «Всё через VPN», где порт ведёт в выход VPN), а без такого порта —
-/// через временный Xray только для проверки. Не проверяются, только пока Xray не скачан.
-fn run_checks(all: Vec<(String, ProxyKind)>) {
-    let total = all.len();
-    let items: Vec<(String, check::How)> = {
-        let a = app();
-        let ready = a.s.enabled && a.failure.is_none();
-        let exe = a.exe();
-        all.into_iter()
-            .filter_map(|(id, kind)| {
-                if !matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Http(ProxyServer { tls: true, .. })) {
-                    return Some((id, check::How::Direct(Box::new(kind))));
-                }
-                let all_vpn = a.s.mode == Mode::AllVpn && a.s.vpn.as_deref() != Some(id.as_str());
-                let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(id.clone()) && !a.busy.contains_key(&x.port)).map(|x| x.port);
-                match port {
-                    Some(port) if ready && !all_vpn => Some((id, check::How::Port(port))),
-                    _ => exe.clone().map(|x| (id, check::How::TempXray(x, Box::new(kind)))),
-                }
-            })
-            .collect()
-    };
-    let skipped = total - items.len();
-    if items.is_empty() {
-        if skipped > 0 {
-            show_message(
-                tf!(
-                    "VLESS and HTTPS are checked via Xray, and it is not downloaded yet (skipped: {skipped})",
-                    "VLESS и HTTPS проверяются через Xray, а он ещё не скачан (не проверено: {skipped})",
-                ),
-                true,
-            );
-        }
+/// Проверка всей группы: `light` — только подключение; полная — одним временным Xray на всю группу.
+fn check_group_ui(gid: String, light: bool, manual: bool) {
+    if UI.with(|u| !u.borrow_mut().group_checking.insert(gid.clone())) {
         return;
     }
-    UI.with(|u| u.borrow_mut().checking.extend(items.iter().map(|(id, _)| id.clone())));
+    let (items, exe, is_auto, v6) = {
+        let a = app();
+        let Some(g) = a.s.groups.iter().find(|g| g.id == gid) else {
+            UI.with(|u| {
+                u.borrow_mut().group_checking.remove(&gid);
+            });
+            return;
+        };
+        let items: Vec<(String, ProxyKind)> = g.proxies.iter().filter(|p| !p.gone).map(|p| (p.id.clone(), p.kind.clone())).collect();
+        // IPv6 у серверов — по кнопке и когда о ком-то ещё не известно; фоновые и лёгкие проверки его не трогают.
+        let unknown = g.proxies.iter().any(|p| !p.gone && p.check.as_ref().and_then(|c| c.ipv6).is_none());
+        let v6 = !light && (manual || unknown);
+        (items, a.exe(), g.auto, v6)
+    };
+    if items.is_empty() {
+        UI.with(|u| {
+            u.borrow_mut().group_checking.remove(&gid);
+        });
+        return;
+    }
+    let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
+    UI.with(|u| u.borrow_mut().checking.extend(ids.iter().cloned()));
     refresh();
-    let n = items.len();
+    let done_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let done_clone = done_count.clone();
+    let ok_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ok_clone = ok_count.clone();
     std::thread::spawn(move || {
-        check::many(items, |id, c, e| {
+        core::check_group(exe.as_deref(), items, light, v6, move |id, c, e| {
+            done_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if c.ok {
+                ok_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             app().set_check(&id, c, e);
             let _ = slint::invoke_from_event_loop(move || {
                 UI.with(|u| u.borrow_mut().checking.remove(&id));
                 refresh_soon();
             });
         });
-        let _ = app().save();
+        let done_n = done_count.load(std::sync::atomic::Ordering::Relaxed);
+        let ok = ok_count.load(std::sync::atomic::Ordering::Relaxed);
+        let switched = if is_auto {
+            match app().auto_checked(&gid, now_secs()) {
+                Ok(m) => m,
+                Err(e) => {
+                    app().log.push(e);
+                    None
+                }
+            }
+        } else {
+            let _ = app().save();
+            None
+        };
         let _ = slint::invoke_from_event_loop(move || {
-            if skipped > 0 {
-                show_message(
-                    tf!(
-                        "Checked proxies: {n}; VLESS and HTTPS skipped — Xray is not downloaded yet: {skipped}",
-                        "Проверено прокси: {n}; VLESS и HTTPS не проверены — Xray ещё не скачан: {skipped}",
-                    ),
-                    false,
-                );
-            } else if n > 1 {
-                show_message(tf!("Checked proxies: {n}", "Проверено прокси: {n}"), false);
+            UI.with(|u| {
+                let mut u = u.borrow_mut();
+                u.group_checking.remove(&gid);
+                for id in &ids {
+                    u.checking.remove(id);
+                }
+            });
+            if manual {
+                let mut msg = tf!("Checked {done_n}, responding: {ok}", "Проверено {done_n}, отвечают {ok}");
+                if let Some(s) = switched {
+                    msg.push_str(" · ");
+                    msg.push_str(&s);
+                }
+                show_message(msg, false);
             }
             refresh();
+            schedule_autos();
         });
     });
+}
+
+fn schedule_autos() {
+    let now = now_secs();
+    let (next, due_items) = {
+        let Some(m) = APP.get() else { return };
+        let Ok(a) = m.try_lock() else {
+            AUTO_TIMER.with(|t| t.start(slint::TimerMode::SingleShot, Duration::from_secs(60), schedule_autos));
+            return;
+        };
+        let (due, next) = a.autos_due(now);
+        let due_items: Vec<(String, bool)> = due
+            .into_iter()
+            .map(|gid| {
+                let light = a.s.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.autosel.light);
+                (gid, light)
+            })
+            .collect();
+        (next, due_items)
+    };
+    for (gid, light) in due_items {
+        check_group_ui(gid, light, false);
+    }
+    if let Some(t) = next {
+        let wait = t.saturating_sub(now).clamp(60, 3600);
+        AUTO_TIMER.with(|timer| timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), schedule_autos));
+    } else {
+        AUTO_TIMER.with(|timer| timer.stop());
+    }
 }
 
 /// Проверка одного прокси: напрямую, а если у него есть порт и приложение включено — ещё и через порт.
 /// В «Всё через VPN» порт ведёт в выход VPN, а не в свой прокси: через порт не проверяем (иначе прокси
 /// запишется IP выхода VPN).
 fn check_one(id: String) {
+    if id.starts_with(subscription::AUTO_PREFIX) {
+        return;
+    }
     let exe = app().exe();
     let (kind, port, enabled, all_vpn) = {
         let a = app();
         let Some(p) = a.s.proxy(&id) else { return };
+        if p.gone {
+            return;
+        }
         // Порт занят чужой программой — его ответ не про этот прокси.
         let port = a.s.ports.iter().find(|x| x.target == Target::Proxy(id.clone()) && !a.busy.contains_key(&x.port)).map(|x| x.port);
         // Порт ведёт в свой прокси, если режим не «Всё через VPN» или этот прокси и есть выход VPN.
@@ -770,7 +1477,7 @@ fn check_one(id: String) {
     refresh();
     std::thread::spawn(move || {
         // VLESS и HTTPS-прокси напрямую не проверить — только через порт.
-        let vless = matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Http(ProxyServer { tls: true, .. }));
+        let vless = matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Xray(_) | ProxyKind::Http(ProxyServer { tls: true, .. }));
         let (c, e) = check::proxy(&kind);
         let direct_ok = c.ok;
         if !vless {
@@ -1179,6 +1886,8 @@ fn picker_select(i: usize) {
         p.selected = Some(i);
         p.name = g.name.clone();
         picker_from_exe(p, &g.main_exe, &g.root);
+        let chromium = shuntway::launch::looks_chromium(std::path::Path::new(&g.main_exe));
+        let _ = slint::invoke_from_event_loop(move || with_win(|w| w.set_prog_chromium(chromium as i32)));
         for f in g.files.iter().filter(|f| f.outside_root) {
             let hint = if f.shared { t!("will also match other apps", "поймает и другие программы") } else { t!("launched by app", "запущен программой") };
             p.caught.push((f.exe.clone(), hint.into(), f.shared, !f.shared));
@@ -1204,6 +1913,10 @@ fn open_program_dialog(w: &AppWindow, edit: Option<usize>) {
         }
         key = target_key(&p.target);
     }
+    let launch = edit.and_then(|i| a.s.programs.get(i)).and_then(|p| p.launch.clone());
+    w.set_prog_launch(launch.is_some() as i32);
+    w.set_prog_chromium(launch.as_ref().is_some_and(|l| l.chromium) as i32);
+    w.set_prog_start_menu(launch.as_ref().is_some_and(|l| l.start_menu));
     UI.with(|u| {
         let mut u = u.borrow_mut();
         u.picker = picker;
@@ -1234,7 +1947,14 @@ fn picker_program() -> Option<Program> {
         if root.is_empty() && files.is_empty() {
             return None;
         }
-        Some(Program { name: p.name.clone(), root, files, target: Target::Direct })
+        let exe = p.path_segments.join("\\");
+        let launch = win_get(|w| (w.get_prog_launch() == 1).then(|| shuntway::model::Launch {
+            exe: exe.clone(),
+            chromium: w.get_prog_chromium() == 1,
+            port: 0,
+            start_menu: w.get_prog_start_menu(),
+        }));
+        Some(Program { name: p.name.clone(), root, files, target: Target::Direct, launch })
     })
 }
 
@@ -1295,7 +2015,15 @@ fn pick_window_pid(pid: u32) {
 
 /// Окно «Изменить прокси»: HTTP, HTTPS, SOCKS5 — поля; VLESS — новая ссылка и настройки клиента (Mux, режим XHTTP).
 fn open_proxy_edit(id: &str) {
-    let Some(p) = app().s.proxy(id).cloned() else { return };
+    let p = {
+        let a = app();
+        if a.s.group_of(id).is_some_and(|g| !g.sub.is_empty()) {
+            show_message(t!("A subscription server changes only with the subscription update", "Сервер подписки меняется только обновлением подписки").into(), true);
+            return;
+        }
+        let Some(p) = a.s.proxy(id).cloned() else { return };
+        p
+    };
     set_ctx(Ctx::EditProxy(id.to_string(), None));
     with_win(|w| {
         w.set_pe_name(ss(&p.name));
@@ -1304,7 +2032,7 @@ fn open_proxy_edit(id: &str) {
         match &p.kind {
             ProxyKind::Vless(v) => {
                 w.set_pe_vless(true);
-                pe_show_vless(w, v, true);
+                pe_show_vless(w, v, true, true);
             }
             ProxyKind::Http(s) | ProxyKind::Socks(s) => {
                 w.set_pe_vless(false);
@@ -1319,9 +2047,28 @@ fn open_proxy_edit(id: &str) {
                 w.set_pe_pass(ss(&s.pass));
                 w.set_pe_block_udp(s.block_udp);
             }
+            ProxyKind::Xray(_) => return,
         }
         w.set_dialog(8);
     });
+}
+
+const FP_PRESETS: [&str; 10] = ["chrome", "firefox", "safari", "edge", "ios", "android", "360", "qq", "random", "randomized"];
+
+fn fp_to_ui(fp: &str) -> (i32, String) {
+    let trimmed = fp.trim();
+    match FP_PRESETS.iter().position(|&p| p == trimmed) {
+        Some(i) => (i as i32, String::new()),
+        None => (FP_PRESETS.len() as i32, trimmed.to_string()),
+    }
+}
+
+fn fp_from_ui(idx: i32, custom: &str) -> String {
+    if let Some(&preset) = FP_PRESETS.get(idx as usize) {
+        preset.to_string()
+    } else {
+        custom.trim().to_string()
+    }
 }
 
 /// Прокси из вкладки «Вручную» окна «Добавить прокси»: (название, прокси) или понятная ошибка для окна.
@@ -1356,7 +2103,7 @@ fn manual_proxy(w: &AppWindow) -> Result<(String, ProxyKind), String> {
         return Err(t!("Enter the user ID (UUID)", "Укажите ID пользователя (UUID)").into());
     }
     let security = ["reality", "tls", "none"][w.get_ma_security().clamp(0, 2) as usize];
-    let network = ["tcp", "xhttp", "ws", "grpc"][w.get_ma_network().clamp(0, 3) as usize];
+    let network = ["tcp", "xhttp", "ws", "grpc", "httpupgrade"][w.get_ma_network().clamp(0, 4) as usize];
     let sni = text(w.get_ma_sni());
     let public_key = text(w.get_ma_pbk());
     if security == "reality" && (sni.is_empty() || public_key.is_empty()) {
@@ -1375,6 +2122,8 @@ fn manual_proxy(w: &AppWindow) -> Result<(String, ProxyKind), String> {
     } else {
         serde_json::Value::Null
     };
+    let encryption = text(w.get_ma_encryption());
+    let fp = fp_from_ui(w.get_ma_fp_idx(), &w.get_ma_fp());
     let v = Vless {
         address,
         port,
@@ -1383,29 +2132,42 @@ fn manual_proxy(w: &AppWindow) -> Result<(String, ProxyKind), String> {
         network: network.into(),
         security: security.into(),
         sni: if security == "none" { String::new() } else { sni },
-        fingerprint: if security == "none" { String::new() } else { text(w.get_ma_fp()) },
+        fingerprint: if security == "none" { String::new() } else { fp },
         public_key: if security == "reality" { public_key } else { String::new() },
         short_id: if security == "reality" { text(w.get_ma_sid()) } else { String::new() },
         spider_x: if security == "reality" { text(w.get_ma_spx()) } else { String::new() },
+        pqv: if security == "reality" { text(w.get_ma_pqv()) } else { String::new() },
         path: if network == "tcp" { String::new() } else { text(w.get_ma_path()) },
-        host: if matches!(network, "xhttp" | "ws") { text(w.get_ma_host()) } else { String::new() },
-        mode: if network == "xhttp" { ["auto", "packet-up", "stream-up", "stream-one"][w.get_ma_xmode().clamp(0, 3) as usize].into() } else { String::new() },
+        host: if matches!(network, "xhttp" | "ws" | "httpupgrade") { text(w.get_ma_host()) } else { String::new() },
+        mode: match network {
+            "xhttp" => ["auto", "packet-up", "stream-up", "stream-one"][w.get_ma_xmode().clamp(0, 3) as usize].into(),
+            "grpc" if w.get_ma_grpc_multi() => "multi".into(),
+            _ => String::new(),
+        },
+        authority: if network == "grpc" { text(w.get_ma_authority()) } else { String::new() },
         alpn: if security == "tls" { text(w.get_ma_alpn()) } else { String::new() },
+        encryption: if encryption.is_empty() { "none".into() } else { encryption },
+        ech: if security == "tls" { text(w.get_ma_ech()) } else { String::new() },
+        pcs: if security == "tls" { text(w.get_ma_pcs()) } else { String::new() },
+        vcn: String::new(),
         // Mux — только для TCP без Vision (с Vision сервер ждёт flow).
         mux: network == "tcp" && !vision && w.get_ma_mux(),
+        fragment: security != "none" && w.get_ma_fragment(),
         extra,
     };
     Ok((name, ProxyKind::Vless(v)))
 }
 
-/// Сводка VLESS и переключатели под его транспорт. `own` — это сам прокси (берутся и его Mux, и режим XHTTP).
-fn pe_show_vless(w: &AppWindow, v: &Vless, own: bool) {
+/// Сводка VLESS и переключатели под его транспорт. `own` — это сам прокси (берутся и его Mux, режим XHTTP и дробление).
+fn pe_show_vless(w: &AppWindow, v: &Vless, own: bool, update_fp: bool) {
     let net = if v.network.is_empty() { "tcp" } else { v.network.as_str() };
     let vision = !v.flow.is_empty();
+    let has_tls = matches!(v.security.as_str(), "reality" | "tls");
     let way = match (net, vision) {
         ("tcp", true) => "TCP + Vision".to_string(),
         ("tcp", false) => "TCP".to_string(),
         ("xhttp", _) => "XHTTP".to_string(),
+        ("httpupgrade", _) => "HTTPUpgrade".to_string(),
         (n, _) => n.to_uppercase(),
     };
     let sec = match v.security.as_str() {
@@ -1422,11 +2184,21 @@ fn pe_show_vless(w: &AppWindow, v: &Vless, own: bool) {
         },
         None => t!(" · extra settings from link", " · доп. настройки из ссылки").to_string(),
     };
-    w.set_pe_summary(ss(format!("{} · {way} · {sec}{extra}", ProxyKind::Vless(v.clone()).endpoint())));
+    let enc = if !v.encryption.is_empty() && v.encryption != "none" { " · VLESS Encryption" } else { "" };
+    let frag_on = if own { v.fragment } else { w.get_pe_fragment() };
+    let frag = if has_tls && frag_on { t!(" · TLS split", " · дробление TLS") } else { "" };
+    w.set_pe_summary(ss(format!("{} · {way} · {sec}{enc}{frag}{extra}", ProxyKind::Vless(v.clone()).endpoint())));
     w.set_pe_network(ss(net));
     w.set_pe_vision(vision);
+    w.set_pe_tls(has_tls);
+    if update_fp {
+        let (idx, custom) = fp_to_ui(&v.fingerprint);
+        w.set_pe_fp_idx(idx);
+        w.set_pe_fp(ss(custom));
+    }
     if own {
         w.set_pe_mux(v.mux);
+        w.set_pe_fragment(v.fragment);
         w.set_pe_xmode(match v.mode.as_str() {
             "packet-up" => 1,
             "stream-up" => 2,
@@ -1442,6 +2214,255 @@ fn pe_show_vless(w: &AppWindow, v: &Vless, own: bool) {
             _ => 0,
         });
     }
+}
+
+// ── Подписки
+
+fn client_from_idx(i: i32) -> subscription::Client {
+    match i {
+        1 => subscription::Client::Incy,
+        2 => subscription::Client::Shuntway,
+        3 => subscription::Client::Custom,
+        _ => subscription::Client::Happ,
+    }
+}
+
+fn idx_from_client(c: subscription::Client) -> i32 {
+    match c {
+        subscription::Client::Happ => 0,
+        subscription::Client::Incy => 1,
+        subscription::Client::Shuntway => 2,
+        subscription::Client::Custom => 3,
+    }
+}
+
+fn update_subscription(id: String, manual: bool) {
+    let busy = UI.with(|u| !u.borrow_mut().sub_updating.insert(id.clone()));
+    if busy {
+        return;
+    }
+    let Some(sub) = app().subscription(&id) else {
+        UI.with(|u| {
+            u.borrow_mut().sub_updating.remove(&id);
+        });
+        return;
+    };
+    refresh();
+    std::thread::spawn(move || {
+        let fetched = subscription::fetch(&sub);
+        let (res, auto_gids) = {
+            let mut a = app();
+            let res = a.apply_fetched(&id, fetched, now_secs());
+            let auto_gids: Vec<(String, bool)> = if res.is_ok() {
+                a.sub_autos_in_use(&id)
+                    .into_iter()
+                    .map(|gid| {
+                        let light = a.s.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.autosel.light);
+                        (gid, light)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if !manual {
+                match &res {
+                    Ok(m) if !m.is_empty() => a.log.push(m.clone()),
+                    Err(e) => a.log.push(e.clone()),
+                    _ => {}
+                }
+            }
+            (res, auto_gids)
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            UI.with(|u| {
+                u.borrow_mut().sub_updating.remove(&id);
+            });
+            if manual {
+                match res {
+                    Ok(msg) => show_message(msg, false),
+                    Err(e) => show_message(e, true),
+                }
+            }
+            refresh();
+            schedule_subs();
+            for (gid, light) in auto_gids {
+                check_group_ui(gid, light, false);
+            }
+        });
+    });
+}
+
+fn schedule_subs() {
+    let now = now_secs();
+    let (has_subs, due, next) = {
+        let Some(m) = APP.get() else { return };
+        let Ok(a) = m.try_lock() else {
+            SUBS_TIMER.with(|t| t.start(slint::TimerMode::SingleShot, Duration::from_secs(60), schedule_subs));
+            return;
+        };
+        let (due, next) = a.subs_due(now);
+        (!a.s.subs.is_empty(), due, next)
+    };
+    if !has_subs {
+        SUBS_TIMER.with(|t| t.stop());
+        return;
+    }
+    for id in due {
+        update_subscription(id, false);
+    }
+    if let Some(t) = next {
+        let wait = t.saturating_sub(now).clamp(60, 6 * 3600);
+        SUBS_TIMER.with(|timer| timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), schedule_subs));
+    } else {
+        SUBS_TIMER.with(|timer| timer.stop());
+    }
+}
+
+fn open_sub_delete_confirm(sub_id: &str) {
+    let (title, n) = {
+        let a = app();
+        let title = a.s.subs.iter().find(|x| x.id == sub_id).map(sub_title).unwrap_or_default();
+        let n = a.s.groups.iter().filter(|g| g.sub == sub_id).count();
+        (title, n)
+    };
+    open_confirm(
+        tf!("Delete subscription \"{title}\" with all its groups ({n})?", "Удалить подписку «{title}» со всеми её группами ({n})?"),
+        Ctx::DeleteSub(sub_id.to_string()),
+    );
+}
+
+fn open_sub_settings_by_group(gid: &str) {
+    let sub_id = app()
+        .s
+        .groups
+        .iter()
+        .find(|g| g.id == gid)
+        .map(|g| g.sub.clone())
+        .filter(|s| !s.is_empty());
+    if let Some(id) = sub_id {
+        open_sub_settings(&id);
+    }
+}
+
+fn open_sub_settings(sub_id: &str) {
+    let (sub, via_list) = {
+        let a = app();
+        let Some(sub) = a.subscription(sub_id) else { return };
+        let ports: Vec<u16> = a.s.ports.iter().map(|p| p.port).collect();
+        (sub, ports)
+    };
+    set_ctx(Ctx::SubSettings(sub.id.clone()));
+    let mut via_ports = vec![0u16];
+    let mut via_labels = vec![ss(t!("Direct", "Напрямую"))];
+    for p in via_list {
+        via_ports.push(p);
+        via_labels.push(ss(tf!("Via port {p}", "Через порт {p}")));
+    }
+    let via_index = via_ports.iter().position(|&p| p == sub.via_port).unwrap_or(0) as i32;
+    UI.with(|u| u.borrow_mut().se_via_ports = via_ports);
+
+    let expire = if sub.info.expire > 0 {
+        tf!("until {}", "до {}", fmt_date(sub.info.expire))
+    } else {
+        t!("never expires", "бессрочно").into()
+    };
+    let traffic = sub_traffic_text(&sub.info);
+    let updated = if sub.updated > 0 {
+        tf!("updated {}", "обновлено {}", fmt_datetime_short(sub.updated))
+    } else {
+        t!("not updated yet", "ещё не обновлялась").into()
+    };
+    let every_provider = if sub.info.interval > 0 {
+        tf!("Provider (every {} h)", "Как просит провайдер (раз в {} ч)", sub.info.interval)
+    } else {
+        t!("Provider (daily)", "Как просит провайдер (раз в сутки)").into()
+    };
+    let every_idx = match sub.every {
+        subscription::Every::Provider => 0,
+        subscription::Every::Hours(3) => 1,
+        subscription::Every::Hours(6) => 2,
+        subscription::Every::Hours(12) => 3,
+        subscription::Every::Hours(24) => 4,
+        subscription::Every::Hours(_) => 0,
+        subscription::Every::Manual => 5,
+    };
+
+    with_win(|w| {
+        w.set_se_title(ss(tf!("Subscription \"{}\"", "Подписка «{}»", sub_title(&sub))));
+        w.set_se_info(ss(format!("{expire} · {traffic} · {updated}")));
+        w.set_se_sub_error(ss(if sub.error.is_empty() {
+            String::new()
+        } else {
+            tf!("Update failed: {}", "Не обновилась: {}", sub.error)
+        }));
+        w.set_se_announce(ss(&sub.info.announce));
+        w.set_se_support_url(ss(&sub.info.support_url));
+        w.set_se_url(ss(&sub.url));
+        w.set_se_client(idx_from_client(sub.client));
+        w.set_se_ua(ss(&sub.user_agent));
+        w.set_se_hwid(ss(&sub.hwid));
+        w.set_se_every_provider(ss(every_provider));
+        w.set_se_every(every_idx);
+        w.set_se_via_labels(model(via_labels));
+        w.set_se_via_index(via_index);
+        w.set_se_error(ss(""));
+        w.set_dialog(9);
+    });
+}
+
+const AUTO_EVERY: [u32; 5] = [0, 5, 15, 30, 60];
+
+fn open_group_settings(gid: &str) {
+    let (g, status, sub_link) = {
+        let a = app();
+        let Some(g) = a.s.groups.iter().find(|g| g.id == gid).cloned() else { return };
+        let status = if g.autosel.checked == 0 {
+            t!("This group has not been checked yet", "Группа ещё не проверялась").to_string()
+        } else {
+            let time_str = fmt_time_hm(g.autosel.checked);
+            let pick_part = match g.auto_pick() {
+                Some(p) => {
+                    let lbl = a.proxy_label(&p.id).unwrap_or_default();
+                    match &p.check {
+                        Some(c) if c.ok => tf!("{lbl} · {} ms", "{lbl} · {} мс", c.ms),
+                        _ => lbl,
+                    }
+                }
+                None => "—".into(),
+            };
+            tf!("Now: {pick_part} · checked {time_str}", "Сейчас: {pick_part} · проверено {time_str}")
+        };
+        let sub_link = if g.sub.is_empty() {
+            String::new()
+        } else {
+            a.s.subs
+                .iter()
+                .find(|s| s.id == g.sub)
+                .map(|sub| tf!("Subscription \"{}\" — settings…", "Подписка «{}» — настроить…", sub_title(sub)))
+                .unwrap_or_default()
+        };
+        (g, status, sub_link)
+    };
+    set_ctx(Ctx::GroupSettings(gid.to_string()));
+    let every_idx = AUTO_EVERY
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, &v)| v.abs_diff(g.autosel.every))
+        .map(|(i, _)| i as i32)
+        .unwrap_or(2);
+    let live_count = g.proxies.iter().filter(|p| !p.gone).count() as i32;
+    with_win(|w| {
+        w.set_gs_name(ss(&g.name));
+        w.set_gs_auto(g.auto);
+        w.set_gs_every(every_idx);
+        w.set_gs_light(if g.autosel.light { 1 } else { 0 });
+        w.set_gs_faster(if g.autosel.faster { 1 } else { 0 });
+        w.set_gs_live_count(live_count);
+        w.set_gs_status(ss(status));
+        w.set_gs_sub_link(ss(sub_link));
+        w.set_gs_error(ss(""));
+        w.set_dialog(10);
+    });
 }
 
 fn open_text(title: &str, value: &str, c: Ctx) {
@@ -1500,8 +2521,12 @@ fn open_port_dialog(title: String, edit: Option<&Port>, proxy_key: String) {
 }
 
 fn current_group_id() -> Option<String> {
-    let gi = win_get(|w| w.get_current_group().max(0) as usize);
-    app().s.groups.get(gi).map(|g| g.id.clone())
+    let gid = win_get(|w| w.get_current_group_id().to_string());
+    if !gid.is_empty() && gid != ASSIGNED_ID {
+        Some(gid)
+    } else {
+        app().s.groups.first().map(|g| g.id.clone())
+    }
 }
 
 /// Язык окна — тот же, что у строк из Rust (`i18n`). Slint требует вызывать после создания окна.
@@ -1510,16 +2535,85 @@ fn apply_ui_language(lang: Language) {
     let _ = slint::select_bundled_translation(code);
 }
 
+/// Латинская буква клавиши, которая в текущей раскладке печатает `text` (русская «м» → «v», греческая «ω» → «v» и
+/// т. д.): Slint узнаёт Ctrl+V и прочие сочетания только по латинской букве. Спрашиваем Windows (`VkKeyScanW` —
+/// виртуальная клавиша символа в раскладке потока окна), поэтому подходит любая раскладка без таблиц. Латиница
+/// (английская, испанская, …) и не буквы — None: их Slint понимает сам.
+fn latin_key(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() || c.is_ascii() || c.len_utf16() != 1 {
+        return None;
+    }
+    let mut buf = [0u16; 1];
+    c.encode_utf16(&mut buf);
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayoutList, VkKeyScanExW, VkKeyScanW, HKL};
+    // Сначала — раскладка окна сейчас; нет такой буквы (раскладку только что переключили) — остальные установленные.
+    let mut vk = unsafe { VkKeyScanW(buf[0]) };
+    if vk == -1 {
+        let mut list = [HKL::default(); 32];
+        let n = unsafe { GetKeyboardLayoutList(Some(&mut list)) }.max(0) as usize;
+        vk = list[..n.min(list.len())].iter().map(|&l| unsafe { VkKeyScanExW(buf[0], l) }).find(|&v| v != -1).unwrap_or(-1);
+    }
+    if vk == -1 {
+        return None;
+    }
+    let code = (vk & 0xff) as u8;
+    code.is_ascii_uppercase().then(|| code.to_ascii_lowercase() as char)
+}
+
 fn build_window() -> AppWindow {
     let w = AppWindow::new().expect("window");
     apply_ui_language(app().s.language);
 
     // Шапка
-    w.on_set_enabled(|on| act(move |a| a.set_enabled(on)));
-    w.on_set_mode(|i| {
-        if let Some(m) = Mode::ALL.get(i as usize).copied() {
-            act(move |a| a.set_mode(m));
+    // Ctrl + буква не латинской раскладки: повторить нажатие латинской буквой той же клавиши (Ctrl ещё зажат —
+    // поле получит Ctrl+V и т. п.).
+    w.on_latin_shortcut(|text| {
+        let Some(c) = latin_key(text.as_str()) else { return false };
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            with_win(|w| {
+                let t: SharedString = c.to_string().into();
+                w.window().dispatch_event(slint::platform::WindowEvent::KeyPressed { text: t.clone() });
+                w.window().dispatch_event(slint::platform::WindowEvent::KeyReleased { text: t });
+            });
+        });
+        true
+    });
+    w.on_set_dns_bypass_block(|on| act(move |a| a.set_block_dns_bypass(on)));
+    w.on_set_enabled(|on| {
+        UI.with(|u| u.borrow_mut().pending_mode = None);
+        act(move |a| a.set_enabled(on));
+    });
+    w.on_apply_switch(|| {
+        let (mode_opt, vpn_opt) = {
+            let a = app();
+            let pending = UI.with(|u| u.borrow().pending_mode);
+            win_get(|w| compute_switch(w, &a, pending))
+        };
+        if mode_opt.is_none() && vpn_opt.is_none() {
+            return;
         }
+        UI.with(|u| u.borrow_mut().pending_mode = None);
+        let vpn_target = vpn_opt.as_ref().map(|id| Target::Proxy(id.clone()));
+        run_bg_after(move |a| a.switch(mode_opt, vpn_opt), false, move || after_target_selected(vpn_target.as_ref()));
+    });
+    w.on_set_mode(|i| {
+        let Some(m) = Mode::ALL.get(i as usize).copied() else { return };
+        let (live, cur_mode) = {
+            let a = app();
+            (a.s.enabled && a.failure.is_none(), a.s.mode)
+        };
+        if !live {
+            UI.with(|u| u.borrow_mut().pending_mode = None);
+            act(move |a| a.set_mode(m));
+            return;
+        }
+        UI.with(|u| {
+            u.borrow_mut().pending_mode = if m == cur_mode { None } else { Some(m) };
+        });
+        let a = app();
+        with_win(|w| update_switch_ui(w, &a));
     });
     w.on_page_changed(|p| {
         if p == 3 && win_get(|w| w.get_settings_page()) == 1 {
@@ -1535,13 +2629,128 @@ fn build_window() -> AppWindow {
     });
     w.on_close_dialog(close_dialog);
 
-    // Выходы: группы
-    w.on_select_group(|i| {
+    // Выходы: группы и подписки
+    w.on_select_group_id(|id| {
         with_win(|w| {
-            w.set_current_group(i);
+            w.set_current_sub_id(ss(""));
+            w.set_current_group_id(id);
             w.set_selected_proxy(ss(""));
         });
         refresh();
+    });
+    w.on_select_sub(|id| {
+        with_win(|w| {
+            w.set_current_sub_id(id);
+            w.set_current_group_id(ss(""));
+            w.set_selected_proxy(ss(""));
+        });
+        refresh();
+    });
+    w.on_toggle_fold(|key| {
+        let key = key.to_string();
+        {
+            let mut a = app();
+            let mut v = a.s.view.clone();
+            let open = !v.open(&key);
+            v.folds.insert(key, open);
+            if let Err(e) = a.set_view(v) {
+                a.log.push(e);
+            }
+        }
+        refresh();
+    });
+    w.on_sidebar_resized(|px| {
+        let width = px.clamp(220, 420) as u32;
+        let mut a = app();
+        let mut v = a.s.view.clone();
+        v.sidebar = width;
+        if let Err(e) = a.set_view(v) {
+            a.log.push(e);
+        }
+    });
+    w.on_sub_update(|id| update_subscription(id.to_string(), true));
+    w.on_sub_settings(|id| open_sub_settings(id.as_str()));
+    w.on_sub_delete_id(|id| open_sub_delete_confirm(id.as_str()));
+    w.on_sub_auto_all(|sub_id, on| {
+        let sub_id = sub_id.to_string();
+        run_bg_after(move |a| a.set_sub_auto(&sub_id, on), false, schedule_autos);
+    });
+    w.on_sp_open_support(|| {
+        let url = win_get(|w| w.get_sp_support_url().trim().to_string());
+        if url.starts_with("https://") || url.starts_with("http://") {
+            open_in_browser(&url);
+        }
+    });
+    w.on_sp_auto_all(|on| {
+        let sub_id = win_get(|w| w.get_current_sub_id().to_string());
+        if sub_id.is_empty() {
+            return;
+        }
+        run_bg_after(move |a| a.set_sub_auto(&sub_id, on), false, schedule_autos);
+    });
+    w.on_sp_toggle_auto(|gid, on| {
+        let gid = gid.to_string();
+        std::thread::spawn(move || {
+            let r = {
+                let mut a = app();
+                let cur = a.s.groups.iter().find(|g| g.id == gid).map(|g| g.autosel.clone()).unwrap_or_default();
+                let settings = if on && cur.is_default() { AutoSettings::on() } else { cur };
+                a.set_group_auto(&gid, on, settings)
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                match r {
+                    Ok(m) => show_message(m, false),
+                    Err(e) => show_message(e, true),
+                }
+                refresh();
+                schedule_autos();
+            });
+        });
+    });
+    w.on_sp_toggle_section(|name| {
+        let sub_id = win_get(|w| w.get_current_sub_id().to_string());
+        if sub_id.is_empty() {
+            return;
+        }
+        let sec = name.to_string();
+        let (was_on, gid) = {
+            let a = app();
+            let Some(sub) = a.subscription(&sub_id) else { return };
+            let gid = a.s.groups.iter().find(|g| g.sub == sub_id && g.section == sec).map(|g| g.id.clone());
+            (!sub.off.contains(&sec), gid)
+        };
+        if was_on {
+            if let Some(gid) = gid {
+                run_bg_after(move |a| a.remove_group(&gid), false, schedule_autos);
+                return;
+            }
+            let res = {
+                let mut a = app();
+                let Some(mut sub) = a.subscription(&sub_id) else { return };
+                if !sub.off.contains(&sec) {
+                    sub.off.push(sec);
+                }
+                a.set_subscription(sub)
+            };
+            if let Err(e) = res {
+                show_message(e, true);
+                return;
+            }
+            refresh();
+            return;
+        }
+        let res = {
+            let mut a = app();
+            let Some(mut sub) = a.subscription(&sub_id) else { return };
+            sub.off.retain(|s| s != &sec);
+            a.set_subscription(sub)
+        };
+        if let Err(e) = res {
+            show_message(e, true);
+            return;
+        }
+        refresh();
+        update_subscription(sub_id, true);
     });
     w.on_add_group(|| open_text(t!("New group", "Новая группа"), "", Ctx::NewGroup));
     w.on_group_rename(|id| {
@@ -1549,14 +2758,85 @@ fn build_window() -> AppWindow {
         open_text(t!("Rename group", "Переименовать группу"), &name, Ctx::RenameGroup(id.to_string()));
     });
     w.on_group_delete(|id| {
-        let (name, n) = app().s.groups.iter().find(|g| g.id == id.as_str()).map(|g| (g.name.clone(), g.proxies.len())).unwrap_or_default();
-        open_confirm(
+        let (name, n, is_sub) = app()
+            .s
+            .groups
+            .iter()
+            .find(|g| g.id == id.as_str())
+            .map(|g| (g.name.clone(), g.proxies.len(), !g.sub.is_empty()))
+            .unwrap_or_default();
+        let msg = if is_sub {
+            tf!(
+                "Delete group \"{name}\" ({n} proxies)? This subscription section will no longer be fetched.",
+                "Удалить группу «{name}» ({n} прокси)? Раздел подписки больше не будет браться.",
+            )
+        } else {
             tf!(
                 "Delete group \"{name}\" and its proxies ({n})? Traffic using them will lose internet.",
                 "Удалить группу «{name}» и прокси в ней ({n})? Что шло через них, останется без сети.",
-            ),
-            Ctx::DeleteGroup(id.to_string()),
-        );
+            )
+        };
+        open_confirm(msg, Ctx::DeleteGroup(id.to_string()));
+    });
+    w.on_group_sub_update(|gid| {
+        let sub_id = app().s.groups.iter().find(|g| g.id == gid.as_str()).map(|g| g.sub.clone()).unwrap_or_default();
+        if !sub_id.is_empty() {
+            update_subscription(sub_id, true);
+        }
+    });
+    w.on_group_sub_settings(|gid| open_sub_settings_by_group(gid.as_str()));
+    w.on_group_sub_delete(|gid| {
+        let sub_id = app().s.groups.iter().find(|g| g.id == gid.as_str()).map(|g| g.sub.clone()).unwrap_or_default();
+        if !sub_id.is_empty() {
+            open_sub_delete_confirm(&sub_id);
+        }
+    });
+    w.on_group_settings(|gid| open_group_settings(gid.as_str()));
+    w.on_group_settings_sub(|| {
+        let Ctx::GroupSettings(gid) = ctx() else { return };
+        close_dialog();
+        open_sub_settings_by_group(&gid);
+    });
+    w.on_group_settings_ok(|| {
+        let Ctx::GroupSettings(gid) = ctx() else { return };
+        let (name, on, every_idx, light_idx, faster_idx) = win_get(|w| {
+            (w.get_gs_name().to_string(), w.get_gs_auto(), w.get_gs_every(), w.get_gs_light(), w.get_gs_faster())
+        });
+        if name.trim().is_empty() {
+            with_win(|w| w.set_gs_error(ss(t!("enter group name", "укажите название группы"))));
+            return;
+        }
+        let autosel = AutoSettings {
+            every: AUTO_EVERY[every_idx.clamp(0, 4) as usize],
+            light: light_idx == 1,
+            faster: faster_idx == 1,
+            ..Default::default()
+        };
+        std::thread::spawn(move || {
+            let r = (|| -> Result<(bool, String), String> {
+                let mut a = app();
+                let msg = a.set_group_auto(&gid, on, autosel)?;
+                if a.s.groups.iter().find(|g| g.id == gid).is_some_and(|g| g.name != name.trim()) {
+                    a.rename_group(&gid, &name)?;
+                }
+                let used = a.s.used_autos().iter().any(|g| g.id == gid);
+                Ok((used && a.auto_needs_check(&gid), msg))
+            })();
+            let _ = slint::invoke_from_event_loop(move || match r {
+                Ok((needs_check, msg)) => {
+                    close_dialog();
+                    if !msg.is_empty() {
+                        show_message(msg, false);
+                    }
+                    refresh();
+                    schedule_autos();
+                    if needs_check {
+                        check_group_ui(gid, false, false);
+                    }
+                }
+                Err(e) => with_win(|w| w.set_gs_error(ss(e))),
+            });
+        });
     });
 
     // Выходы: таблица
@@ -1565,40 +2845,58 @@ fn build_window() -> AppWindow {
         with_win(|w| w.set_filter(i));
         refresh();
     });
-    w.on_select_proxy(|id| with_win(|w| w.set_selected_proxy(id)));
+    w.on_select_proxy(|id| {
+        with_win(|w| w.set_selected_proxy(id));
+        let a = app();
+        with_win(|w| update_switch_ui(w, &a));
+    });
     w.on_check_proxy(|id| check_one(id.to_string()));
     w.on_proxy_check(|id| check_one(id.to_string()));
     w.on_check_all(|| {
-        let gi = win_get(|w| w.get_current_group().max(0) as usize);
-        let items = app().s.groups.get(gi).map(|g| g.proxies.iter().map(|p| (p.id.clone(), p.kind.clone())).collect::<Vec<_>>()).unwrap_or_default();
-        run_checks(items);
+        if let Some(gid) = current_group_id() {
+            check_group_ui(gid, false, true);
+        }
     });
     w.on_open_paste(|| {
-        let Some(gid) = current_group_id() else {
-            show_message(t!("Create a group first", "Сначала создайте группу").into(), true);
-            return;
-        };
+        let gid = current_group_id().unwrap_or_default();
         set_ctx(Ctx::Paste(gid));
+        let hwid = subscription::default_hwid();
         with_win(|w| {
+            w.set_paste_tab(0);
             w.set_paste_text(ss(""));
             w.set_paste_error(ss(""));
             // Вкладка «Вручную» — каждый раз с чистыми полями.
             w.set_ma_type(0);
-            for f in [AppWindow::set_ma_name, AppWindow::set_ma_address, AppWindow::set_ma_port, AppWindow::set_ma_user, AppWindow::set_ma_pass, AppWindow::set_ma_sni, AppWindow::set_ma_id, AppWindow::set_ma_pbk, AppWindow::set_ma_sid, AppWindow::set_ma_spx, AppWindow::set_ma_path, AppWindow::set_ma_host, AppWindow::set_ma_alpn, AppWindow::set_ma_extra, AppWindow::set_ma_error] {
+            for f in [AppWindow::set_ma_name, AppWindow::set_ma_address, AppWindow::set_ma_port, AppWindow::set_ma_user, AppWindow::set_ma_pass, AppWindow::set_ma_sni, AppWindow::set_ma_id, AppWindow::set_ma_pbk, AppWindow::set_ma_sid, AppWindow::set_ma_spx, AppWindow::set_ma_pqv, AppWindow::set_ma_path, AppWindow::set_ma_host, AppWindow::set_ma_authority, AppWindow::set_ma_alpn, AppWindow::set_ma_ech, AppWindow::set_ma_pcs, AppWindow::set_ma_extra, AppWindow::set_ma_error] {
                 f(w, ss(""));
             }
-            w.set_ma_fp(ss("chrome"));
+            w.set_ma_encryption(ss("none"));
+            w.set_ma_fp_idx(0);
+            w.set_ma_fp(ss(""));
             w.set_ma_block_udp(false);
+            w.set_ma_fragment(false);
             w.set_ma_security(0);
             w.set_ma_network(0);
             w.set_ma_vision(true);
             w.set_ma_mux(false);
+            w.set_ma_grpc_multi(false);
             w.set_ma_xmode(0);
+            // Вкладка «Подписка»
+            w.set_sub_url(ss(""));
+            w.set_sub_client(0);
+            w.set_sub_ua(ss(""));
+            w.set_sub_hwid(ss(&hwid));
+            w.set_sub_error(ss(""));
+            w.set_sub_busy(false);
             w.set_dialog(1);
         });
     });
     w.on_manual_ok(|| {
         let Ctx::Paste(gid) = ctx() else { return };
+        if gid.is_empty() {
+            with_win(|w| w.set_ma_error(ss(t!("Create a group first", "Сначала создайте группу"))));
+            return;
+        }
         let r = win_get(|w| Some(manual_proxy(w))).unwrap_or_else(|| Err(String::new()));
         let (name, kind) = match r {
             Ok(x) => x,
@@ -1623,6 +2921,10 @@ fn build_window() -> AppWindow {
     });
     w.on_paste_ok(|| {
         let Ctx::Paste(gid) = ctx() else { return };
+        if gid.is_empty() {
+            with_win(|w| w.set_paste_error(ss(t!("Create a group first", "Сначала создайте группу"))));
+            return;
+        }
         let (text, ty) = win_get(|w| (w.get_paste_text().to_string(), w.get_paste_type()));
         let unknown = match ty {
             1 => Some(import::ProxyKind::Http),
@@ -1651,22 +2953,128 @@ fn build_window() -> AppWindow {
             });
         });
     });
+    w.on_sub_add_ok(|| {
+        if win_get(|w| w.get_sub_busy()) {
+            return;
+        }
+        let (url, client_idx, ua, hwid) = win_get(|w| {
+            (
+                w.get_sub_url().trim().to_string(),
+                w.get_sub_client(),
+                w.get_sub_ua().trim().to_string(),
+                w.get_sub_hwid().trim().to_string(),
+            )
+        });
+        if app().s.subs.iter().any(|x| x.url.trim() == url) {
+            with_win(|w| w.set_sub_error(ss(t!("this subscription is already added", "эта подписка уже добавлена"))));
+            return;
+        }
+        let sub = subscription::Subscription {
+            url: url.clone(),
+            client: client_from_idx(client_idx),
+            user_agent: ua,
+            hwid,
+            ..Default::default()
+        };
+        with_win(|w| {
+            w.set_sub_busy(true);
+            w.set_sub_error(ss(""));
+        });
+        std::thread::spawn(move || {
+            let res = subscription::fetch(&sub).and_then(|fetched| {
+                let mut a = app();
+                let msg = a.add_subscription(sub, &fetched, now_secs())?;
+                let sid = a.s.subs.iter().find(|x| x.url.trim() == url).map(|x| x.id.clone());
+                let gid = sid.as_deref().and_then(|id| a.s.groups.iter().find(|g| g.sub == id).map(|g| g.id.clone()));
+                Ok((msg, sid, gid))
+            });
+            let _ = slint::invoke_from_event_loop(move || {
+                with_win(|w| w.set_sub_busy(false));
+                match res {
+                    Ok((msg, sid, gid)) => {
+                        close_dialog();
+                        with_win(|w| {
+                            if let Some(id) = gid {
+                                w.set_current_sub_id(ss(""));
+                                w.set_current_group_id(ss(id));
+                            } else if let Some(id) = sid {
+                                w.set_current_sub_id(ss(id));
+                                w.set_current_group_id(ss(""));
+                            }
+                            w.set_selected_proxy(ss(""));
+                        });
+                        show_message(msg, false);
+                        refresh();
+                        schedule_subs();
+                    }
+                    Err(e) => with_win(|w| w.set_sub_error(ss(e))),
+                }
+            });
+        });
+    });
 
     // Меню прокси
     w.on_proxy_enable(|id| {
+        if !app().s.mode.uses_vpn() {
+            show_message(
+                t!(
+                    "In \"Ports only\" and \"Ports and apps\" modes each port and app has its own exit — select the server there (Settings → Ports, Apps)",
+                    "В режимах «Только порты» и «Порты и программы» у каждого порта и программы свой выход — сервер выбирается у них (Настройки → Порты, Программы)"
+                )
+                .into(),
+                true,
+            );
+            return;
+        }
         let id = id.to_string();
-        act(move |a| a.use_as_vpn(&id));
+        let t = Target::Proxy(id.clone());
+        run_bg_after(move |a| a.use_as_vpn(&id), false, move || after_target_selected(Some(&t)));
     });
-    w.on_proxy_copy(|id| match app().copy_text(id.as_str()) {
-        Some(t) => copy(t),
-        None => show_message(t!("VLESS can only be copied via a port: \"Give port…\"", "VLESS копируется только через порт: «Дать порт…»").into(), true),
+    w.on_proxy_pin_auto(|id| {
+        let id = id.to_string();
+        act(move |a| a.pin_auto(&id));
+    });
+    w.on_proxy_copy(|id| {
+        let a = app();
+        match a.copy_text(id.as_str()) {
+            Some(t) => {
+                drop(a);
+                copy(t);
+            }
+            None => {
+                let is_vless = matches!(a.s.proxy(id.as_str()).map(|p| &p.kind), Some(ProxyKind::Vless(_)));
+                drop(a);
+                let msg = if is_vless {
+                    t!("VLESS can only be copied via a port: \"Give port…\"", "VLESS копируется только через порт: «Дать порт…»")
+                } else {
+                    t!("This exit can only be copied via a port: \"Assign port…\"", "Этот выход копируется только через порт: «Дать порт…»")
+                };
+                show_message(msg.into(), true);
+            }
+        }
     });
     w.on_proxy_give_port(|id| {
         let name = app().proxy_label(id.as_str()).unwrap_or_default();
         open_port_dialog(tf!("Port for {name}", "Порт для {name}"), None, format!("proxy:{id}"));
     });
+    // «Удалить порт N» в меню сервера: тот же порт, что в «Настройки → Порты» (там тоже без подтверждения).
+    w.on_proxy_remove_port(|id| {
+        let target = Target::Proxy(id.to_string());
+        let Some(n) = app().s.ports.iter().find(|p| p.target == target).map(|p| p.port) else { return };
+        run_bg_after(move |a| a.remove_port(n), false, schedule_autos);
+    });
     w.on_proxy_rename(|id| {
-        let name = app().s.proxy(id.as_str()).map(|p| p.name.clone()).unwrap_or_default();
+        if id.starts_with(subscription::AUTO_PREFIX) {
+            return;
+        }
+        let name = {
+            let a = app();
+            let Some(p) = a.s.proxy(id.as_str()) else { return };
+            if p.gone {
+                return;
+            }
+            p.name.clone()
+        };
         open_text(t!("Proxy name (empty = address)", "Название прокси (пусто — адрес)"), &name, Ctx::RenameProxy(id.to_string()));
     });
     w.on_proxy_edit(|id| open_proxy_edit(id.as_str()));
@@ -1686,15 +3094,20 @@ fn build_window() -> AppWindow {
             Ok(v) => (v, String::new()),
             Err(e) => (None, e),
         };
+        let has_link = link.is_some();
         // Что показывать (TCP/XHTTP, Vision) — по новой ссылке, нет её — по текущему прокси.
         let shown = link.as_deref().cloned().or_else(|| match app().s.proxy(&id).map(|p| p.kind.clone()) {
             Some(ProxyKind::Vless(v)) => Some(v),
             _ => None,
         });
         set_ctx(Ctx::EditProxy(id, link));
+        let update_fp = has_link || err.is_empty();
         with_win(|w| {
             if let Some(v) = &shown {
-                pe_show_vless(w, v, false);
+                pe_show_vless(w, v, false, update_fp);
+                if has_link && !v.flow.is_empty() {
+                    w.set_pe_mux(false);
+                }
             }
             w.set_pe_error(ss(&err));
         });
@@ -1702,13 +3115,15 @@ fn build_window() -> AppWindow {
     w.on_proxy_edit_ok(|| {
         let Ctx::EditProxy(id, link) = ctx() else { return };
         let Some(cur) = app().s.proxy(&id).map(|p| p.kind.clone()) else { return };
-        let (name, vals) = win_get(|w| {
+        let (name, pe_fp_idx, pe_fp, vals) = win_get(|w| {
             (
                 w.get_pe_name().to_string(),
-                (w.get_pe_type(), w.get_pe_address().trim().to_string(), w.get_pe_port().trim().to_string(), w.get_pe_user().to_string(), w.get_pe_pass().to_string(), w.get_pe_link().trim().to_string(), w.get_pe_mux(), w.get_pe_xmode(), w.get_pe_block_udp()),
+                w.get_pe_fp_idx(),
+                w.get_pe_fp().to_string(),
+                (w.get_pe_type(), w.get_pe_address().trim().to_string(), w.get_pe_port().trim().to_string(), w.get_pe_user().to_string(), w.get_pe_pass().to_string(), w.get_pe_link().trim().to_string(), w.get_pe_mux(), w.get_pe_fragment(), w.get_pe_xmode(), w.get_pe_block_udp()),
             )
         });
-        let (ty, address, port, user, pass, link_text, mux, xmode, block_udp) = vals;
+        let (ty, address, port, user, pass, link_text, mux, fragment, xmode, block_udp) = vals;
         let kind = match cur {
             ProxyKind::Vless(old) => {
                 if !link_text.is_empty() && link.is_none() {
@@ -1716,8 +3131,13 @@ fn build_window() -> AppWindow {
                     return;
                 }
                 let mut v = link.map(|b| *b).unwrap_or(old);
-                // Настройки клиента: Mux — только для TCP; режим XHTTP — только для XHTTP.
-                v.mux = mux && v.network == "tcp";
+                // Настройки клиента: Mux — только для TCP без Vision; режим XHTTP — только для XHTTP; дробление — только с TLS/Reality.
+                v.mux = mux && v.network == "tcp" && v.flow.is_empty();
+                let has_tls = matches!(v.security.as_str(), "reality" | "tls");
+                v.fragment = fragment && has_tls;
+                if has_tls {
+                    v.fingerprint = fp_from_ui(pe_fp_idx, &pe_fp);
+                }
                 if v.network == "xhttp" {
                     v.mode = ["auto", "packet-up", "stream-up", "stream-one"][xmode.clamp(0, 3) as usize].to_string();
                 }
@@ -1743,6 +3163,7 @@ fn build_window() -> AppWindow {
                     ProxyKind::Http(srv)
                 }
             }
+            ProxyKind::Xray(_) => return,
         };
         act_dialog(move |a| a.update_proxy(&id, &name, kind).map(|_| t!("Proxy saved", "Прокси сохранён").to_string()));
     });
@@ -1751,6 +3172,9 @@ fn build_window() -> AppWindow {
         act(move |a| a.move_proxies(&[id], &gid).map(|_| t!("Moved", "Перенесено").to_string()));
     });
     w.on_proxy_replace(|id| {
+        if id.starts_with(subscription::AUTO_PREFIX) {
+            return;
+        }
         let note = {
             let a = app();
             let (p, g, s, vpn) = a.s.usage(id.as_str());
@@ -1760,7 +3184,16 @@ fn build_window() -> AppWindow {
         open_pick(t!("Replace everywhere with…", "Заменить везде на…"), &note, false, false, String::new(), Ctx::Replace(id.to_string()));
     });
     w.on_proxy_delete(|id| {
-        let label = app().proxy_label(id.as_str()).unwrap_or_default();
+        if id.starts_with(subscription::AUTO_PREFIX) {
+            return;
+        }
+        let label = {
+            let a = app();
+            if a.s.group_of(id.as_str()).is_some_and(|g| !g.sub.is_empty()) && a.s.proxy(id.as_str()).is_some_and(|p| !p.gone) {
+                return;
+            }
+            a.proxy_label(id.as_str()).unwrap_or_default()
+        };
         open_confirm(
             tf!(
                 "Delete proxy {label}? Traffic using it will lose internet.",
@@ -1768,6 +3201,65 @@ fn build_window() -> AppWindow {
             ),
             Ctx::DeleteProxy(id.to_string()),
         );
+    });
+
+    // Настройки подписки (диалог 9)
+    w.on_se_open_support(|| {
+        let url = win_get(|w| w.get_se_support_url().trim().to_string());
+        if url.starts_with("https://") || url.starts_with("http://") {
+            open_in_browser(&url);
+        }
+    });
+    w.on_se_reset_hwid(|| {
+        let hwid = subscription::default_hwid();
+        with_win(|w| w.set_se_hwid(ss(&hwid)));
+    });
+    w.on_se_delete(|| {
+        let Ctx::SubSettings(sub_id) = ctx() else { return };
+        open_sub_delete_confirm(&sub_id);
+    });
+    w.on_se_save(|| {
+        let Ctx::SubSettings(sub_id) = ctx() else { return };
+        let Some(mut sub) = app().subscription(&sub_id) else {
+            close_dialog();
+            return;
+        };
+        let (url, client_idx, ua, hwid, every_idx, via_idx) = win_get(|w| {
+            (
+                w.get_se_url().to_string(),
+                w.get_se_client(),
+                w.get_se_ua().to_string(),
+                w.get_se_hwid().to_string(),
+                w.get_se_every(),
+                w.get_se_via_index(),
+            )
+        });
+        sub.url = url;
+        sub.client = client_from_idx(client_idx);
+        sub.user_agent = ua;
+        sub.hwid = hwid;
+        sub.every = match every_idx {
+            1 => subscription::Every::Hours(3),
+            2 => subscription::Every::Hours(6),
+            3 => subscription::Every::Hours(12),
+            4 => subscription::Every::Hours(24),
+            5 => subscription::Every::Manual,
+            _ => subscription::Every::Provider,
+        };
+        sub.via_port = UI.with(|u| u.borrow().se_via_ports.get(via_idx.max(0) as usize).copied().unwrap_or(0));
+        let refetch = match app().set_subscription(sub) {
+            Ok(r) => r,
+            Err(e) => {
+                with_win(|w| w.set_se_error(ss(e)));
+                return;
+            }
+        };
+        close_dialog();
+        refresh();
+        schedule_subs();
+        if refetch {
+            update_subscription(sub_id, true);
+        }
     });
 
     // Общий список «через»
@@ -1792,11 +3284,38 @@ fn build_window() -> AppWindow {
     // Окно «Подтверждение»
     w.on_confirm_ok(|| match ctx() {
         Ctx::DeleteGroup(id) => {
-            with_win(|w| w.set_current_group(0));
-            act_dialog(move |a| a.remove_group(&id))
+            with_win(|w| {
+                w.set_current_group_id(ss(""));
+                w.set_current_sub_id(ss(""));
+            });
+            run_bg_after(move |a| a.remove_group(&id), true, schedule_autos);
         }
-        Ctx::DeleteProxy(id) => act_dialog(move |a| a.remove_proxies(&[id])),
-        Ctx::Import(path) => act_dialog(move |a| a.import(&path)),
+        Ctx::DeleteSub(id) => {
+            with_win(|w| {
+                w.set_current_group_id(ss(""));
+                w.set_current_sub_id(ss(""));
+            });
+            std::thread::spawn(move || {
+                let r = app().remove_subscription(&id);
+                let _ = slint::invoke_from_event_loop(move || {
+                    match r {
+                        Ok(m) => {
+                            close_dialog();
+                            show_message(m, false);
+                        }
+                        Err(e) => show_message(e, true),
+                    }
+                    refresh();
+                    schedule_subs();
+                    schedule_autos();
+                });
+            });
+        }
+        Ctx::DeleteProxy(id) => run_bg_after(move |a| a.remove_proxies(&[id]), true, schedule_autos),
+        Ctx::Import(path) => run_bg_after(move |a| a.import(&path), true, || {
+            schedule_subs();
+            schedule_autos();
+        }),
         Ctx::FirewallOn => act_dialog(|a| a.set_firewall(true)),
         _ => close_dialog(),
     });
@@ -1808,16 +3327,22 @@ fn build_window() -> AppWindow {
             show_message(t!("Select an item in the list", "Выберите строку в списке").into(), true);
             return;
         };
+        let t2 = t.clone();
         match ctx() {
-            Ctx::PickProgram(i) => act_dialog(move |a| a.set_program_target(i, t).map(|_| String::new())),
-            Ctx::PickSite(i) => act_dialog(move |a| a.set_site_target(i, t).map(|_| String::new())),
-            Ctx::PickPort(n) => act_dialog(move |a| {
-                let p = a.s.port(n).cloned().ok_or(t!("port not found", "порт не найден"))?;
-                a.update_port(n, &p.listen, n, &p.name, t).map(|_| String::new())
-            }),
+            Ctx::PickProgram(i) => run_bg_after(move |a| a.set_program_target(i, t).map(|_| String::new()), true, move || after_target_selected(Some(&t2))),
+            Ctx::PickSite(i) => run_bg_after(move |a| a.set_site_target(i, t).map(|_| String::new()), true, move || after_target_selected(Some(&t2))),
+            Ctx::PickPort(n) => run_bg_after(
+                move |a| {
+                    let p = a.s.port(n).cloned().ok_or(t!("port not found", "порт не найден"))?;
+                    a.update_port(n, &p.listen, n, &p.name, t).map(|_| String::new())
+                },
+                true,
+                move || after_target_selected(Some(&t2)),
+            ),
             Ctx::Replace(from) => {
                 if let Target::Proxy(to) = t {
-                    act_dialog(move |a| a.replace_everywhere(&from, &to))
+                    let t2 = Target::Proxy(to.clone());
+                    run_bg_after(move |a| a.replace_everywhere(&from, &to), true, move || after_target_selected(Some(&t2)));
                 }
             }
             _ => close_dialog(),
@@ -1864,12 +3389,14 @@ fn build_window() -> AppWindow {
             return;
         };
         let listen = listen.trim().to_string();
+        let target2 = target.clone();
         std::thread::spawn(move || {
             let r = match edit {
                 Some(old) => app().update_port(old, &listen, port, &name, target).map(|_| None),
                 None => app().add_port(&listen, port, &name, target).map(Some),
             };
             let _ = slint::invoke_from_event_loop(move || {
+                let ok = r.is_ok();
                 match r {
                     Ok(Some(addr)) => {
                         close_dialog();
@@ -1886,6 +3413,9 @@ fn build_window() -> AppWindow {
                     Err(e) => show_message(e, true),
                 }
                 refresh();
+                if ok {
+                    after_target_selected(Some(&target2));
+                }
             });
         });
     });
@@ -1909,7 +3439,7 @@ fn build_window() -> AppWindow {
             let _ = std::process::Command::new("explorer.exe").arg(d).spawn();
         }
     });
-    w.on_program_delete(|i| act(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into())));
+    w.on_program_delete(|i| run_bg_after(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into()), false, schedule_autos));
     w.on_proc_search_edited(|t| {
         UI.with(|u| u.borrow_mut().picker.search = t.to_string());
         with_win(picker_fill);
@@ -1982,6 +3512,7 @@ fn build_window() -> AppWindow {
         }
     });
     w.on_pick_window(start_pick_window);
+    w.on_program_shortcut(|i| run_bg_after(move |a| a.recreate_shortcut(i as usize), false, || {}));
     w.on_target_changed(|key| {
         // Отложенно: выбор меняется и из кода, пока заняты настройки или состояние окна.
         let key = key.to_string();
@@ -2007,15 +3538,25 @@ fn build_window() -> AppWindow {
             show_message(t!("Select an app", "Выберите программу").into(), true);
             return;
         };
+        if let Some(l) = &p.launch {
+            if let Err(e) = shuntway::launch::check_exe(&l.exe) {
+                show_message(e, true);
+                return;
+            }
+        }
         let no_udp = goes_without_udp(&target);
-        p.target = target;
-        act_dialog(move |a| {
-            let r = match edit {
-                Some(i) => a.update_program(i, p).map(|_| t!("App saved", "Программа сохранена").to_string()),
-                None => a.add_program(p),
-            }?;
-            Ok(if no_udp { tf!("{r}. No UDP via this exit: voice and UDP in games will not work", "{r}. UDP через этот выход не идёт: голос и UDP в играх не пройдут") } else { r })
-        });
+        p.target = target.clone();
+        run_bg_after(
+            move |a| {
+                let r = match edit {
+                    Some(i) => a.update_program(i, p).map(|_| t!("App saved", "Программа сохранена").to_string()),
+                    None => a.add_program(p),
+                }?;
+                Ok(if no_udp { tf!("{r}. No UDP via this exit: voice and UDP in games will not work", "{r}. UDP через этот выход не идёт: голос и UDP в играх не пройдут") } else { r })
+            },
+            true,
+            move || after_target_selected(Some(&target)),
+        );
     });
 
     // Сайты
@@ -2046,7 +3587,7 @@ fn build_window() -> AppWindow {
         let key = app().s.sites.get(i as usize).map(|x| target_key(&x.target)).unwrap_or_default();
         open_pick(t!("Via", "Через"), "", true, true, key, Ctx::PickSite(i as usize));
     });
-    w.on_site_delete(|i| act(move |a| a.remove_site(i as usize).map(|_| t!("Site deleted", "Сайт удалён").into())));
+    w.on_site_delete(|i| run_bg_after(move |a| a.remove_site(i as usize).map(|_| t!("Site deleted", "Сайт удалён").into()), false, schedule_autos));
     w.on_site_ok(|| {
         let Ctx::Site { edit } = ctx() else { return };
         let (d, e, key) = win_get(|w| (w.get_site_domain().to_string(), w.get_site_extra().to_string(), w.get_target_key().to_string()));
@@ -2054,7 +3595,8 @@ fn build_window() -> AppWindow {
             show_message(t!("Select \"Via\"", "Выберите «через»").into(), true);
             return;
         };
-        act_dialog(move |a| a.set_site(edit, &d, &e, target).map(|d| tf!("{d} saved", "{d} сохранён")));
+        let t2 = target.clone();
+        run_bg_after(move |a| a.set_site(edit, &d, &e, target).map(|d| tf!("{d} saved", "{d} сохранён")), true, move || after_target_selected(Some(&t2)));
     });
 
     // Порты
@@ -2109,7 +3651,7 @@ fn build_window() -> AppWindow {
     });
     w.on_port_delete(|i| {
         let Some(n) = app().s.ports.get(i as usize).map(|p| p.port) else { return };
-        act(move |a| a.remove_port(n));
+        run_bg_after(move |a| a.remove_port(n), false, schedule_autos);
     });
 
     // Общие
@@ -2117,8 +3659,8 @@ fn build_window() -> AppWindow {
         if on {
             open_confirm(
                 t!(
-                    "Enable leak protection? While it is on, internet is routed via Xray only: if Xray crashes, the app is off or closed, there will be no internet (local network still works). Disable using the same switch.",
-                    "Включить защиту от утечек? Пока она включена, в интернет можно только через Xray: если Xray упал, приложение выключено или закрыто — интернета не будет (локальная сеть работает). Снять — этим же переключателем.",
+                    "Enable permanent leak protection? While it is on, internet is routed via Xray only in any mode: if Xray crashes, the app is off or closed, and after a restart or a power failure until Shuntway starts, there will be no internet (local network still works). Disable using the same switch.",
+                    "Включить постоянную защиту от утечек? Пока она включена, в интернет можно только через Xray в любом режиме: если Xray упал, приложение выключено или закрыто, а после перезагрузки или сбоя питания — пока Shuntway не запустится, интернета не будет (локальная сеть работает). Снять — этим же переключателем.",
                 )
                 .into(),
                 Ctx::FirewallOn,
@@ -2379,7 +3921,28 @@ fn single_instance_wait(wait: Duration) -> bool {
 }
 
 fn main() {
-    if std::env::args().any(|a| a == "--unblock") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Ярлык программы: без прав администратора (программа не должна получить права), окно Shuntway не нужно.
+    if let Some(i) = args.iter().position(|a| a == "--run") {
+        shuntway::i18n::set(App::saved_language());
+        shuntway::launch::run(args.get(i + 1).map(String::as_str).unwrap_or(""));
+        return;
+    }
+    if !winsys::is_elevated() && !args.iter().any(|a| a == "--elevated") {
+        // Уже запущена — окно показать (или снять защиту) без запроса прав.
+        let cmd = if args.iter().any(|a| a == "--unblock") { "unblock" } else { "show" };
+        if let Ok(mut p) = std::fs::OpenOptions::new().read(true).write(true).open(winsys::PIPE) {
+            use std::io::Write;
+            let _ = writeln!(p, "{}", serde_json::json!({ "cmd": cmd }));
+            return;
+        }
+        // Права нужны для перехвата и защиты: попросить у Windows и перезапуститься (отказ — просто выход).
+        let mut again = args.clone();
+        again.push("--elevated".into());
+        let _ = winsys::relaunch_elevated(&again);
+        return;
+    }
+    if args.iter().any(|a| a == "--unblock") {
         unblock();
         return;
     }
@@ -2399,6 +3962,18 @@ fn main() {
         EXE.set(exe).ok();
     }
     APP.set(Mutex::new(App::load())).ok();
+    // DNS Shuntway (перехват): адреса сайта из списка — в правило до ответа программе. Зовётся из потока DNS.
+    if let Some(m) = APP.get() {
+        if let Ok(mut a) = m.lock() {
+            a.on_site = Some(std::sync::Arc::new(|domain: &str, ips: Vec<std::net::IpAddr>| {
+                if let Some(m) = APP.get() {
+                    if let Ok(mut a) = m.lock() {
+                        a.add_site_ips(domain, ips);
+                    }
+                }
+            }));
+        }
+    }
     // Xray завершился: вызывается в потоке чтения его вывода (не в окне) — там и разбираемся, без опроса.
     app().core.on_exit = Some(|run_id, reason| {
         let msg = app().on_core_exit(run_id, reason);
@@ -2420,7 +3995,7 @@ fn main() {
                 let _ = slint::invoke_from_event_loop(move || {
                     match r {
                         Ok(m) => show_message(m, false),
-                        Err(e) => show_message(tf!("Failed to disable leak protection: {e}", "Снять защиту не вышло: {e}"), true),
+                        Err(e) => show_message(tf!("Failed to disable permanent protection: {e}", "Снять постоянную защиту не вышло: {e}"), true),
                     }
                     refresh();
                 });
@@ -2428,6 +4003,19 @@ fn main() {
         }
         if req["cmd"] == "show" {
             let _ = slint::invoke_from_event_loop(show_window);
+        }
+        // Ярлык программы (`--run`) при выключенной Shuntway: пользователь согласился включить.
+        if req["cmd"] == "enable" {
+            std::thread::spawn(|| {
+                let r = app().set_enabled(true);
+                let _ = slint::invoke_from_event_loop(move || {
+                    match r {
+                        Ok(m) => show_message(m, false),
+                        Err(e) => show_message(e, true),
+                    }
+                    refresh();
+                });
+            });
         }
         // Только в тестовом режиме: события мыши и клавиатуры прямо в окно.
         if req["cmd"] == "ev" && offscreen() {
@@ -2438,6 +4026,12 @@ fn main() {
         if req["cmd"] == "shot" && offscreen() {
             if let Some(path) = req["path"].as_str().map(String::from) {
                 let _ = slint::invoke_from_event_loop(move || with_win(|w| save_snapshot(w, &path)));
+            }
+        }
+        // Тестовый режим: журнал (Shuntway и Xray) — в файл, для разбора проверок.
+        if req["cmd"] == "log" && offscreen() {
+            if let Some(path) = req["path"].as_str() {
+                let _ = std::fs::write(path, app().log.tail(500).join("\n"));
             }
         }
         serde_json::json!({ "ok": true })
@@ -2477,6 +4071,12 @@ fn main() {
     }
     refresh();
     schedule_update_check();
+    if !app().s.subs.is_empty() {
+        slint::Timer::single_shot(Duration::from_secs(15), schedule_subs);
+    }
+    if !app().s.used_autos().is_empty() {
+        slint::Timer::single_shot(Duration::from_secs(20), schedule_autos);
+    }
 
     if !tray_only {
         show_window();
@@ -2523,8 +4123,8 @@ fn unblock() {
         }
     }
     let (text, icon) = match &r {
-        Ok(()) => (t!("Leak protection disabled: internet is now direct.", "Защита от утечек снята: интернет работает напрямую.").to_string(), MB_ICONINFORMATION),
-        Err(e) => (tf!("Failed to disable leak protection: {e}", "Не удалось снять защиту: {e}"), MB_ICONERROR),
+        Ok(()) => (t!("Permanent leak protection disabled: internet is now direct.", "Постоянная защита от утечек снята: интернет работает напрямую.").to_string(), MB_ICONINFORMATION),
+        Err(e) => (tf!("Failed to disable permanent protection: {e}", "Не удалось снять постоянную защиту: {e}"), MB_ICONERROR),
     };
     let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let c: Vec<u16> = "Shuntway".encode_utf16().chain([0]).collect();
@@ -2585,6 +4185,70 @@ fn test_event(w: &AppWindow, r: &serde_json::Value) {
             };
             win.dispatch_event(WindowEvent::KeyPressed { text: k.clone() });
             win.dispatch_event(WindowEvent::KeyReleased { text: k });
+        }
+        // Нажать / отпустить одну клавишу (для сочетаний: «ctrl» — Control, иначе — текст клавиши, например «м»).
+        "press" | "release" => {
+            let k: SharedString = match r["key"].as_str().unwrap_or("") {
+                "ctrl" => Key::Control.into(),
+                "esc" => Key::Escape.into(),
+                t => t.into(),
+            };
+            if r["kind"] == "press" {
+                win.dispatch_event(WindowEvent::KeyPressed { text: k });
+            } else {
+                win.dispatch_event(WindowEvent::KeyReleased { text: k });
+            }
+        }
+        "paste-tab" => {
+            if w.get_dialog() != 1 {
+                w.invoke_open_paste();
+            }
+            w.set_paste_tab(r["tab"].as_i64().unwrap_or(2) as i32);
+        }
+        "sub-settings" => {
+            let gid = r["group"].as_str().map(String::from).or_else(current_group_id);
+            if let Some(id) = gid {
+                open_sub_settings_by_group(&id);
+            }
+        }
+        "group-settings" => {
+            let gid = r["group"]
+                .as_str()
+                .map(String::from)
+                .or_else(|| r["index"].as_i64().and_then(|i| app().s.groups.get(i as usize).map(|g| g.id.clone())))
+                .or_else(current_group_id);
+            if let Some(id) = gid {
+                open_group_settings(&id);
+            }
+        }
+        "select-group" => {
+            let i = r["index"].as_i64().unwrap_or(0) as usize;
+            if let Some(id) = app().s.groups.get(i).map(|g| g.id.clone()) {
+                w.set_current_sub_id(ss(""));
+                w.set_current_group_id(ss(&id));
+                w.invoke_select_group_id(ss(&id));
+            }
+        }
+        "set-mode" => w.invoke_set_mode(r["index"].as_i64().unwrap_or(0) as i32),
+        "ma-type" => w.set_ma_type(r["index"].as_i64().unwrap_or(0) as i32),
+        "select-proxy" => {
+            let id: SharedString = r["id"].as_str().unwrap_or("").into();
+            w.set_selected_proxy(id.clone());
+            w.invoke_select_proxy(id);
+        }
+        "select-sub" => {
+            if let Some(id) = r["id"].as_str() {
+                w.set_current_sub_id(ss(id));
+                w.set_current_group_id(ss(""));
+                w.invoke_select_sub(ss(id));
+            }
+        }
+        // «Пересоздать ярлык» у программы — для живой проверки ярлыка.
+        "program-shortcut" => w.invoke_program_shortcut(r["index"].as_i64().unwrap_or(0) as i32),
+        // Страница окна (0 Выходы, 1 Программы, 2 Сайты, 3 Настройки) и раздел настроек — для снимков.
+        "page" => {
+            w.set_page(r["index"].as_i64().unwrap_or(0) as i32);
+            w.set_settings_page(r["sub"].as_i64().unwrap_or(0) as i32);
         }
         _ => {}
     }

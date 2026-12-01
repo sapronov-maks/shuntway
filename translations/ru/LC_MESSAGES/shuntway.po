@@ -169,7 +169,7 @@ msgid "No proxies — click \"+ Add proxy\": paste a link or fill in the fields"
 msgstr "Нет прокси — нажмите «+ Добавить прокси»: вставьте ссылку или заполните поля"
 
 #: ui/app.slint:1220
-msgid "Turn on"
+msgid "Enable"
 msgstr "Включить"
 
 #: ui/app.slint:1224
@@ -351,12 +351,18 @@ msgid "LEAK PROTECTION"
 msgstr "ЗАЩИТА ОТ УТЕЧЕК"
 
 #: ui/app.slint:2462
-msgid "On: internet via Xray only"
-msgstr "Включена: в интернет только через Xray"
+msgid "Permanent protection is on"
+msgstr "Постоянная защита включена"
 
 #: ui/app.slint:2462
-msgid "Internet via Xray only"
-msgstr "В интернет только через Xray"
+msgid "Temporary protection turns on by itself in interception modes and disappears together with Shuntway, even after a power failure."
+msgstr "Временная защита включается сама в режимах с перехватом и исчезает вместе с Shuntway, даже после сбоя питания."
+
+msgid "Permanent protection"
+msgstr "Постоянная защита"
+
+msgid "In \"All…\" modes protection is always on while Shuntway runs: only Xray reaches the internet. In \"Ports and apps\" with sites, DNS goes only via Shuntway. Windows removes it by itself when Shuntway exits or crashes, after a restart or a power failure."
+msgstr "В режимах «Всё…» защита работает всегда, пока работает Shuntway: в интернет выходит только Xray. В «Порты и программы» с сайтами DNS идёт только через Shuntway. Windows снимает её сама, когда Shuntway закрылась или упала, после перезагрузки или сбоя питания."
 
 #: ui/app.slint:2477
 msgid "Attention!"
@@ -374,11 +380,11 @@ msgstr "Поддержать…"
 msgid "Support"
 msgstr "Поддержать"
 
-msgid "While protection is on, only Xray can reach the internet. If Xray crashes, the app is switched off or closed, there is no internet at all until you turn protection off here. The local network keeps working."
-msgstr "Пока защита включена, в интернет выходит только Xray. Если Xray упадёт, приложение выключат или закроют — интернета не будет совсем, пока не выключить защиту здесь. Локальная сеть работает."
+msgid "While permanent protection is on, only Xray can reach the internet in any mode, even when the app is switched off or closed, and after a restart or a power failure: no internet at all until Shuntway starts or you turn it off here. The local network keeps working."
+msgstr "Пока постоянная защита включена, в интернет выходит только Xray — в любом режиме, и когда приложение выключено или закрыто, и после перезагрузки или сбоя питания: интернета не будет совсем, пока не запустится Shuntway или пока не выключить её здесь. Локальная сеть работает."
 
-msgid "What it is for: no program reaches the internet past the VPN, even if the VPN drops. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. It uses Windows filters (WFP); the Windows firewall rules are not changed."
-msgstr "Зачем: ни одна программа не уйдёт в интернет мимо VPN, даже если VPN оборвался. Включайте вместе с режимом «Всё…»: в «Только порты» работают только порты, а в «Порты и программы» всё остальное идёт напрямую. Сделано фильтрами Windows (WFP), правила брандмауэра Windows не меняются."
+msgid "What it is for: no program reaches the internet past the VPN, even while Shuntway is not running. Use it with an \"All…\" mode: in \"Ports only\" only ports work, and in \"Ports and apps\" everything else goes direct. Both use Windows filters (WFP); the Windows firewall rules are not changed."
+msgstr "Зачем: ни одна программа не уйдёт в интернет мимо VPN, даже пока Shuntway не запущена. Включайте вместе с режимом «Всё…»: в «Только порты» работают только порты, а в «Порты и программы» всё остальное идёт напрямую. Обе защиты сделаны фильтрами Windows (WFP), правила брандмауэра Windows не меняются."
 
 #: ui/app.slint:2499
 msgid "SETTINGS BACKUP"
@@ -632,3 +638,252 @@ msgstr "нет — например:"
 
 msgid "Service name (serviceName)"
 msgstr "Имя сервиса (serviceName)"
+
+msgid "empty — none"
+msgstr "пусто — none"
+
+msgid "Pinned cert SHA-256 (pcs)"
+msgstr "Хеш сертификата SHA-256 (pcs)"
+
+msgid "Split the first TLS packet"
+msgstr "Дробить первый пакет TLS"
+
+msgid "Cuts the TLS hello into 10–20 byte pieces so DPI finds it harder to recognise the connection. Only on this computer; the server is unchanged."
+msgstr "Режет приветствие TLS на куски по 10–20 байт — блокировщику труднее узнать соединение. Только на этом компьютере, сервер не меняется."
+
+msgid "Update subscription"
+msgstr "Обновить подписку"
+
+msgid "Subscription settings…"
+msgstr "Настройки подписки…"
+
+msgid "Delete group"
+msgstr "Удалить группу"
+
+msgid "Delete subscription"
+msgstr "Удалить подписку"
+
+msgid "Updating…"
+msgstr "Обновляется…"
+
+msgid "Update"
+msgstr "Обновить"
+
+msgid "Subscription"
+msgstr "Подписка"
+
+msgid "Subscription link"
+msgstr "Ссылка подписки"
+
+msgid "Identify as"
+msgstr "Представляться как"
+
+msgid "Custom"
+msgstr "Свой"
+
+msgid "Happ and INCY get the full server list, Shuntway gets links only"
+msgstr "Happ и INCY получают полный список серверов, Shuntway — только ссылки"
+
+msgid "Device ID"
+msgstr "ID устройства"
+
+msgid "From Windows ID — same after reinstall. You can enter your own, e.g. one already registered with the provider."
+msgstr "Из ID Windows — тот же после переустановки. Можно вписать свой, например уже занятый у провайдера."
+
+msgid "Downloading…"
+msgstr "Скачиваю…"
+
+msgid "From Windows ID"
+msgstr "Из ID Windows"
+
+msgid "3 h"
+msgstr "3 ч"
+
+msgid "6 h"
+msgstr "6 ч"
+
+msgid "12 h"
+msgstr "12 ч"
+
+msgid "24 h"
+msgstr "24 ч"
+
+msgid "Manual"
+msgstr "Вручную"
+
+msgid "Download"
+msgstr "Скачивать"
+
+msgid "Sections"
+msgstr "Разделы"
+
+msgid "now"
+msgstr "сейчас"
+
+msgid "Group settings…"
+msgstr "Настройки группы…"
+
+msgid "Group settings"
+msgstr "Настройки группы"
+
+msgid "Auto exit — best server in the group"
+msgstr "Выход «Авто» — лучший сервер группы"
+
+msgid "Shuntway automatically keeps the group's best server and switches if it stops responding"
+msgstr "Shuntway сам держит лучший сервер группы и переключает, если тот перестал отвечать"
+
+msgid "Check servers"
+msgstr "Проверять серверы"
+
+msgid "Don't check"
+msgstr "Не проверять"
+
+msgid "5 min"
+msgstr "5 мин"
+
+msgid "15 min"
+msgstr "15 мин"
+
+msgid "30 min"
+msgstr "30 мин"
+
+msgid "60 min"
+msgstr "60 мин"
+
+msgid "The whole group at once, and only while \"Auto\" is selected somewhere. \"Don't check\" uses the last check, nothing in the background."
+msgstr "Вся группа целиком и только пока «Авто» где-то выбран. «Не проверять» — выбор по последней проверке, в фоне ничего."
+
+msgid "Method"
+msgstr "Способ"
+
+msgid "Full"
+msgstr "Полная"
+
+msgid "Light"
+msgstr "Лёгкая"
+
+msgid "a request via each server: shows that the proxy works and its exit country"
+msgstr "запрос через каждый сервер: видно, что прокси работает, и страну выхода"
+
+msgid "connects to the server only: faster and almost no traffic, but won't notice if the server is up while the proxy isn't working"
+msgstr "только подключение к серверу: быстрее и почти без трафика, но не заметит, если сервер жив, а прокси на нём не работает"
+
+msgid "Nothing is checked in the background"
+msgstr "В фоне ничего не проверяется"
+
+msgid "{} servers: ~{} s per check, ~{} KB"
+msgstr "{} серверов: ~{} с за проверку, ~{} КБ"
+
+msgid "{} servers: ~1–2 s, almost no traffic"
+msgstr "{} серверов: ~1–2 с, почти без трафика"
+
+msgid "Switch"
+msgstr "Переключить"
+
+msgid "Only when not responding"
+msgstr "Только когда не отвечает"
+
+msgid "Also to noticeably faster"
+msgstr "И на заметно более быстрый"
+
+msgid "30% faster and at least 50 ms — so the exit doesn't jump between nearly equal servers (changing IP for sites)"
+msgstr "быстрее на 30 % и не меньше чем на 50 мс — чтобы выход не прыгал между почти равными серверами (смена IP для сайтов)"
+
+msgid "Provider support"
+msgstr "Поддержка провайдера"
+
+msgid "Custom…"
+msgstr "Свой…"
+
+msgid "Custom fingerprint"
+msgstr "Свой отпечаток"
+
+msgid "Pin for Auto"
+msgstr "Закрепить для «Авто»"
+
+msgid "Delete port {}"
+msgstr "Удалить порт {}"
+
+msgid "When to switch"
+msgstr "Переключать"
+
+msgid "Auto exit in all sections:"
+msgstr "Выход «Авто» во всех разделах:"
+
+msgid "Auto exit in all sections"
+msgstr "Выход «Авто» во всех разделах"
+
+msgid "Auto exit"
+msgstr "Выход «Авто»"
+
+msgid "Shuntway automatically keeps the section's best server by checking the group, and switches if it stops responding"
+msgstr "Shuntway сам держит лучший сервер раздела, проверяя группу, и переключает, если тот перестал отвечать"
+
+msgid "Show"
+msgstr "Показывать"
+
+msgid "Used by"
+msgstr "Где"
+
+msgid "Nothing is assigned"
+msgstr "Ничего не назначено"
+
+msgid "turn on"
+msgstr "включить"
+
+msgid "turn off"
+msgstr "выключить"
+
+msgid "Turn on"
+msgstr "Включить"
+
+msgid "The port accepts both HTTP and SOCKS5. If the app lets you choose, pick HTTP: then your DNS is never exposed. For SOCKS5, turn on \"DNS through proxy\" in the app."
+msgstr "Порт понимает и HTTP, и SOCKS5. Если программа позволяет выбрать — выберите HTTP: тогда ваш DNS не светится. Для SOCKS5 включите в программе «DNS через прокси»."
+
+msgid "Sites are recognised by the DNS answer. With no programs in the list, only these sites go through Shuntway."
+msgstr "Сайты узнаются по ответу DNS. Если программ в списке нет, через Shuntway идут только эти сайты."
+
+msgid "Sites are recognised by the DNS answer: Shuntway remembers the site's addresses and sends only them via the exit. If the program list is empty, only the listed sites go through Shuntway — everything else works as without Shuntway, with no load. The ISP does not see the names of listed sites (their DNS goes via the exit); other names it sees, as without Shuntway. A program that connects to a fixed IP without a name is not matched — add that IP in the site's extra addresses."
+msgstr "Сайты узнаются по ответу DNS: Shuntway запоминает адреса сайта и направляет через выход только их. Если в списке программ пусто, через Shuntway идут только сайты из списка — остальное как без Shuntway, без нагрузки. Имена сайтов из списка провайдер не видит (DNS — через выход), остальные — видит, как без Shuntway. Программа, которая подключается к прописанному IP без имени, под правило не попадёт — добавьте этот IP в дополнительные адреса сайта."
+
+msgid "For programs, all traffic goes through Shuntway — that adds load. If a program supports a proxy, a port is better."
+msgstr "Ради программ через Shuntway идёт весь трафик — это нагрузка. Если программа умеет прокси, лучше порт."
+
+msgid "To recognise a program, Shuntway passes all of the computer's traffic through itself: Windows routes traffic by address, not by program. While the list has at least one program, everything goes through Xray — more load, direct connections sometimes stall for 15 s when the ISP drops them, VPNs of other programs (Tailscale and the like) do not work. Better without interception: if a program supports a proxy, set a Shuntway port in it (Settings → Ports). Interception is for games, launchers and programs without proxy support."
+msgstr "Чтобы узнать программу, Shuntway пропускает через себя весь трафик компьютера: Windows направляет трафик по адресу, а не по программе. Пока в списке есть хоть одна программа, через Xray идёт всё — больше нагрузка, прямые соединения при сбоях провайдера иногда подвисают на 15 с, VPN других программ (Tailscale и т. п.) не работают. Лучше без перехвата: если программа умеет прокси — укажите в ней порт Shuntway (Настройки → Порты). Перехват — для игр, лаунчеров и программ, которые прокси не умеют."
+
+msgid "Do not let programs bypass Shuntway DNS"
+msgstr "Не давать программам обходить DNS Shuntway"
+
+msgid "Browsers and programs with their own encrypted DNS (Google, Cloudflare and others) would otherwise bypass the site rules. If some program stopped opening sites — turn this off."
+msgstr "Браузеры и программы с собственным шифрованным DNS (Google, Cloudflare и др.) иначе обходят правила сайтов. Если какая-то программа перестала открывать сайты — выключите."
+
+msgid "Interception"
+msgstr "Перехват"
+
+msgid "Shortcut with proxy"
+msgstr "Ярлык с прокси"
+
+msgid "How to run"
+msgstr "Как пускать"
+
+msgid "Regular"
+msgstr "Обычная"
+
+msgid "Electron / Chromium"
+msgstr "Electron / Chromium"
+
+msgid "Also in the Start menu"
+msgstr "Ещё и в меню «Пуск»"
+
+msgid "Recreate shortcut"
+msgstr "Пересоздать ярлык"
+
+msgid "For games, launchers and programs without proxy settings. Turns on interception of all traffic."
+msgstr "Для игр, лаунчеров и программ без настройки прокси. Включает перехват всего трафика."
+
+msgid "Shortcut \"<name> Shuntway\" on the desktop starts the app with the proxy at once — no interception, no load. For console tools and Electron/Chromium apps (VS Code, Discord, Slack)."
+msgstr "Ярлык «<имя> Shuntway» на рабочем столе запускает программу сразу с прокси — без перехвата и нагрузки. Для консольных и Electron/Chromium (VS Code, Discord, Slack)."
+
+msgid "Electron/Chromium apps also get proxy flags on the command line. Regular apps must not get them. Does not work for games, Steam, Battle.net, voice and Microsoft Store apps — use interception for them."
+msgstr "Программам на Electron/Chromium передаются ещё и флаги прокси в командной строке, обычным — нельзя. Не подходит для игр, Steam, Battle.net, голоса и программ из Microsoft Store — для них перехват."

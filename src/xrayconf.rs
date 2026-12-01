@@ -2,8 +2,8 @@
 //! [перехват: сам Xray → DNS → локальная сеть] → порты → программы (перехват) →
 //! сайты (перехват) → остальное по режиму. «Всё через VPN» — порты и перехват на выход VPN, без правил.
 //! Резервов нет: прокси не отвечает — соединение не устанавливается; неизвестное — в блок, не напрямую.
-//! Системные настройки не трогаем: без правил WFP/брандмауэра; маршруты и адаптер — только у самого TUN Xray,
-//! исчезают вместе с ним.
+//! Системные настройки не трогаем: маршруты и адаптер — только у самого TUN Xray, исчезают вместе с ним. Защита от
+//! утечек (фильтры WFP) — не здесь и не в Xray, а в `firewall.rs`.
 
 use crate::model::{parse_address, Address, Mode, Port, ProxyKind, Settings, Vless, BLOCK, DIRECT};
 use serde_json::{json, Value};
@@ -16,6 +16,13 @@ pub struct Caps {
 }
 
 pub const TUN_TAG: &str = "tun";
+/// Сколько секунд прямое соединение при перехвате всего ждёт подтверждения (`outbounds`, решение пользователя 01.12).
+pub const DIRECT_MAXRT_SECS: u32 = 3;
+/// Имя адаптера перехвата в Windows (по нему ставятся маршруты сайтов).
+pub const TUN_NAME: &str = "Shuntway";
+/// Сеть адаптера перехвата и его DNS (адрес внутри неё; запросы к нему отвечает Shuntway).
+pub const TUN_NET: &str = "198.18.0.1/30"; // защита от утечек (`firewall::TUN_V4`) пропускает эту же сеть
+pub const TUN_DNS: &str = "198.18.0.2";
 pub const DNS_OUT: &str = "dns-out";
 pub const DNS_IN: &str = "dns-internal";
 
@@ -25,14 +32,22 @@ pub const LAN: [&str; 11] = [
     "224.0.0.0/4", "255.255.255.255/32", "fc00::/7", "fe80::/10", "::1/128",
 ];
 
+pub fn dns_up_tag(id: &str) -> String {
+    format!("dns-up-{id}")
+}
+
+/// Выход, ведущий в DNS Shuntway (`dns.rs`).
+pub const DNS_SW: &str = "dns-sw";
+
+/// Вход программы с «Ярлыком с прокси».
+pub fn launch_tag(port: u16) -> String {
+    format!("launch-{port}")
+}
+
 pub fn port_tag(p: &Port) -> String {
     format!("port-{}", p.port)
 }
 
-/// Узнавать домен по началу соединения (в перехвате). ECH прячет имя за `cloudflare-ech.com` — его не подставляем.
-fn sniffing() -> Value {
-    json!({ "enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": false, "domainsExcluded": ["cloudflare-ech.com"] })
-}
 
 /// Путь к самому shuntway.exe для правила «напрямую» (его проверки прокси не должны уходить в перехват).
 /// Путь — настоящий (регистр и папки без ссылок), как у программ пользователя: Xray сравнивает пути с учётом
@@ -50,6 +65,15 @@ fn live_ports<'a>(s: &'a Settings, busy: &'a [u16]) -> impl Iterator<Item = &'a 
 
 pub fn inbounds(s: &Settings, caps: Caps, busy: &[u16]) -> Vec<Value> {
     let mut v = Vec::new();
+    // Входы для шифрованного DNS Shuntway через выход: 127.0.0.1:порт → этот выход.
+    for id in s.dns_exits() {
+        if let Some(port) = s.dns_up.get(&id) {
+            v.push(json!({ "tag": dns_up_tag(&id), "protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": { "auth": "noauth", "udp": false } }));
+        }
+    }
+    for (_, port) in s.launch_ports().filter(|(_, n)| !busy.contains(n)) {
+        v.push(json!({ "tag": launch_tag(port), "protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" } }));
+    }
     for p in live_ports(s, busy) {
         let mut settings = json!({ "auth": "noauth", "udp": true });
         if p.listen == "127.0.0.1" {
@@ -59,39 +83,55 @@ pub fn inbounds(s: &Settings, caps: Caps, busy: &[u16]) -> Vec<Value> {
         v.push(json!({ "tag": port_tag(p), "protocol": "socks", "listen": p.listen, "port": p.port, "settings": settings }));
     }
     if s.needs_tun() {
-        let mut gateway = vec!["172.19.0.1/30".to_string()];
+        // Адрес адаптера — из 198.18.0.0/15 (под тестовые сети, в интернете не используется; WSL и Hyper-V берут
+        // случайную сеть из 172.16–31 — 172.19.x мог совпасть).
+        let mut gateway = vec![TUN_NET.to_string()];
         let mut routes = vec!["0.0.0.0/0".to_string()];
         if caps.ipv6 {
             gateway.push("fc00::19:1/126".into());
             routes.push("::/0".into());
         }
-        let mut settings = json!({
-            "name": "Shuntway", "mtu": 1500, "gateway": gateway,
-            "autoSystemRoutingTable": routes, "autoOutboundsInterface": "auto"
-        });
-        if s.mode.uses_vpn() {
-            // DNS системы — в перехват, оттуда через DNS Xray (DoH через выход VPN): работает и через HTTP-прокси.
-            settings["dns"] = json!(["1.1.1.1"]);
+        let mut settings = json!({ "name": TUN_NAME, "mtu": 1500, "gateway": gateway, "autoOutboundsInterface": "auto" });
+        // Только сайты — маршрутов на всё нет: Shuntway ставит маршруты на адреса сайтов сама, на лету
+        // (`Settings::site_nets`); остальной трафик в перехват не попадает вовсе.
+        if !s.routes_only() {
+            settings["autoSystemRoutingTable"] = json!(routes);
         }
-        v.push(json!({ "tag": TUN_TAG, "protocol": "tun", "port": 0, "settings": settings, "sniffing": sniffing() }));
+        if s.needs_dns() {
+            // DNS системы — в перехват, оттуда — DNS Shuntway (`dns.rs`). Адрес — свой внутренний, а не 1.1.1.1:
+            // увидев в системе DNS Cloudflare или Google, Chrome и Edge сами переходят на свой шифрованный DNS
+            // мимо Windows.
+            settings["dns"] = json!([TUN_DNS]);
+        }
+        // Угадывания сайта по началу соединения нет (решение пользователя 01.12): адрес назначения не подменяется,
+        // программы со своим прокси или VPN работают; сайты узнаются по DNS (docs: tasks/intercept.md).
+        v.push(json!({ "tag": TUN_TAG, "protocol": "tun", "port": 0, "settings": settings }));
     }
     v
 }
 
 fn vless_outbound(tag: &str, v: &Vless) -> Value {
-    let network = if v.network.is_empty() { "tcp" } else { v.network.as_str() };
-    let mut user = json!({ "id": v.id, "encryption": "none" });
+    let network = match v.network.as_str() {
+        "" | "raw" => "tcp",
+        s => s,
+    };
+    let encryption = if v.encryption.is_empty() { "none" } else { v.encryption.as_str() };
+    let mut user = json!({ "id": v.id, "encryption": encryption });
     if !v.flow.is_empty() && !v.mux {
         user["flow"] = json!(v.flow);
     }
     let mut stream = json!({ "network": network, "security": v.security });
     match v.security.as_str() {
         "reality" => {
-            stream["realitySettings"] = json!({
+            let mut r = json!({
                 "serverName": v.sni,
                 "fingerprint": if v.fingerprint.is_empty() { "chrome" } else { v.fingerprint.as_str() },
                 "publicKey": v.public_key, "shortId": v.short_id, "spiderX": v.spider_x
             });
+            if !v.pqv.is_empty() {
+                r["mldsa65Verify"] = json!(v.pqv);
+            }
+            stream["realitySettings"] = r;
         }
         "tls" => {
             let mut tls = json!({ "serverName": v.sni });
@@ -100,6 +140,15 @@ fn vless_outbound(tag: &str, v: &Vless) -> Value {
             }
             if !v.alpn.is_empty() {
                 tls["alpn"] = json!(v.alpn.split(',').collect::<Vec<_>>());
+            }
+            if !v.ech.is_empty() {
+                tls["echConfigList"] = json!(v.ech);
+            }
+            if !v.pcs.is_empty() {
+                tls["pinnedPeerCertSha256"] = json!(v.pcs);
+            }
+            if !v.vcn.is_empty() {
+                tls["verifyPeerCertByName"] = json!(v.vcn);
             }
             stream["tlsSettings"] = tls;
         }
@@ -121,8 +170,21 @@ fn vless_outbound(tag: &str, v: &Vless) -> Value {
             stream["xhttpSettings"] = x;
         }
         "ws" => stream["wsSettings"] = json!({ "path": v.path, "host": v.host }),
-        "grpc" => stream["grpcSettings"] = json!({ "serviceName": v.path }),
+        "httpupgrade" => stream["httpupgradeSettings"] = json!({ "path": v.path, "host": v.host }),
+        "grpc" => {
+            let mut g = json!({ "serviceName": v.path });
+            if !v.authority.is_empty() {
+                g["authority"] = json!(v.authority);
+            }
+            if v.mode == "multi" {
+                g["multiMode"] = json!(true);
+            }
+            stream["grpcSettings"] = g;
+        }
         _ => {}
+    }
+    if v.fragment && matches!(v.security.as_str(), "reality" | "tls") {
+        stream["finalmask"] = fragment_mask();
     }
     let mut out = json!({
         "tag": tag, "protocol": "vless",
@@ -135,9 +197,15 @@ fn vless_outbound(tag: &str, v: &Vless) -> Value {
     out
 }
 
+/// Дробление TLS ClientHello: куски по 10–20 байт, одной отправкой (как у провайдеров для мобильного интернета).
+pub fn fragment_mask() -> Value {
+    json!({ "tcp": [{ "type": "fragment", "settings": { "packets": "tlshello", "lengths": ["10-20"], "delays": ["0"] } }] })
+}
+
 pub fn proxy_outbound(tag: &str, kind: &ProxyKind) -> Value {
     match kind {
         ProxyKind::Vless(x) => vless_outbound(tag, x),
+        ProxyKind::Xray(x) => x.with_tag(tag),
         ProxyKind::Http(p) | ProxyKind::Socks(p) => {
             let proto = if matches!(kind, ProxyKind::Http(_)) { "http" } else { "socks" };
             let mut server = json!({ "address": p.address, "port": p.port });
@@ -153,17 +221,36 @@ pub fn proxy_outbound(tag: &str, kind: &ProxyKind) -> Value {
     }
 }
 
-/// Все прокси: неиспользуемые выходы Xray соединений не открывают, а смена прокси у порта или правила
-/// идёт без перезапуска (`adrules`), не обрывая загрузки на других портах.
-pub fn outbounds(s: &Settings) -> Vec<Value> {
-    let mut v = vec![
-        json!({ "tag": DIRECT, "protocol": "freedom" }),
-        json!({ "tag": BLOCK, "protocol": "blackhole" }),
-    ];
+/// Прокси, на которые сейчас ведут правила (порты, программы, сайты, выход VPN; у «Авто» — выбранный сейчас сервер).
+/// Только они уходят в Xray: при сотнях серверов подписок конфиг остаётся маленьким, а обновление подписки,
+/// поменявшее неиспользуемый сервер, Xray не трогает.
+pub fn used_proxies(s: &Settings, busy: &[u16]) -> std::collections::BTreeSet<String> {
+    rules(s, busy).iter().filter_map(|r| r["outboundTag"].as_str()).filter(|t| s.proxy(t).is_some()).map(String::from).collect()
+}
+
+/// Выходы Xray: служебные + используемые прокси (`used_proxies`). Смена выхода у порта или правила — на лету
+/// (`App::apply_now`: добавить выход, заменить правила, убрать ненужный), без перезапуска Xray.
+pub fn outbounds(s: &Settings, busy: &[u16]) -> Vec<Value> {
+    let mut direct = json!({ "tag": DIRECT, "protocol": "freedom" });
+    // Перехват всего: программа соединяется с Xray мгновенно (у себя) и сама уже не повторит, если провайдер молча
+    // потерял соединение (так бывает с Cloudflare/Google) — Xray ждал бы 16 с. TCP_MAXRT (IPPROTO_TCP=6, опция 5) =
+    // 3 с: попытка бросается через 3 с, Xray повторяет новым соединением (до 5 раз). То же число — сколько открытое
+    // прямое соединение ждёт подтверждений, когда сеть совсем пропала (долгий ответ сервера не мешает: проверено
+    // 01.12.2026, docs/LOG.md). Только при перехвате всего — «только сайты», ярлыки и VPN не затрагиваются.
+    if s.needs_tun() && !s.routes_only() {
+        direct["streamSettings"] = json!({ "sockopt": { "customSockopt": [
+            { "system": "windows", "network": "tcp", "level": "6", "opt": "5", "value": DIRECT_MAXRT_SECS.to_string(), "type": "int" }
+        ] } });
+    }
+    let mut v = vec![direct, json!({ "tag": BLOCK, "protocol": "blackhole" })];
     if s.needs_tun() {
         v.push(json!({ "tag": DNS_OUT, "protocol": "dns" }));
     }
-    for p in s.proxies() {
+    if s.needs_dns() && s.dns_port != 0 {
+        v.push(json!({ "tag": DNS_SW, "protocol": "freedom", "settings": { "redirect": format!("127.0.0.1:{}", s.dns_port) } }));
+    }
+    let used = used_proxies(s, busy);
+    for p in s.proxies().filter(|p| used.contains(&p.id)) {
         v.push(proxy_outbound(&p.id, &p.kind));
     }
     v
@@ -193,6 +280,8 @@ fn site_rules(s: &Settings, inbound_tags: &[String], r: &mut Vec<Value>) {
                 Address::Ip(i) => ips.push(i),
             }
         }
+        // Адреса сайта из ответов DNS Shuntway («способ роутеров»): по ним сайт узнаётся в перехвате.
+        ips.extend(s.site_ips.get(&x.domain.to_ascii_lowercase()).into_iter().flatten().cloned());
         let out = s.out_tag(&x.target);
         if !domains.is_empty() {
             push(s, r, json!({ "ruleTag": format!("site {}", x.domain), "inboundTag": inbound_tags, "domain": domains, "outboundTag": out }));
@@ -203,10 +292,51 @@ fn site_rules(s: &Settings, inbound_tags: &[String], r: &mut Vec<Value>) {
     }
 }
 
+/// Известные серверы шифрованного DNS (DoH 443, DoT 853): Cloudflare (в т. ч. cloudflare-dns.com и для Firefox),
+/// Google, Quad9, AdGuard, OpenDNS, Яндекс, Mullvad.
+pub(crate) const DOH_SERVERS: [&str; 26] = [
+    "1.1.1.1", "1.0.0.1", "2606:4700:4700::1111", "2606:4700:4700::1001", "104.16.248.249", "104.16.249.249",
+    "162.159.61.4", "172.64.41.4", "8.8.8.8", "8.8.4.4", "2001:4860:4860::8888", "2001:4860:4860::8844", "9.9.9.9",
+    "149.112.112.112", "2620:fe::fe", "2620:fe::9", "94.140.14.14", "94.140.15.15", "208.67.222.222", "208.67.220.220",
+    "77.88.8.8", "77.88.8.1", "2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff", "194.242.2.2", "2a07:e340::2",
+];
+
+/// Серверы (IP и порт), через которые сейчас идёт перехваченный трафик: выход VPN (в режимах с ним) и выходы
+/// программ и сайтов (в режимах с правилами). Только серверы с IP-адресом.
+fn exit_servers(s: &Settings) -> Vec<(String, u16)> {
+    let mut ids: Vec<String> = Vec::new();
+    if s.mode.uses_vpn() {
+        ids.push(s.vpn_tag());
+    }
+    if s.mode.uses_rules() {
+        ids.extend(s.programs.iter().map(|p| s.out_tag(&p.target)));
+        ids.extend(s.sites.iter().map(|x| s.out_tag(&x.target)));
+    }
+    let mut v: Vec<(String, u16)> = ids
+        .iter()
+        .filter_map(|id| s.proxy(id))
+        .map(|p| match &p.kind {
+            ProxyKind::Http(x) | ProxyKind::Socks(x) => (x.address.clone(), x.port),
+            ProxyKind::Vless(x) => (x.address.clone(), x.port),
+            ProxyKind::Xray(x) => x.endpoint_parts(),
+        })
+        .filter(|(a, port)| *port != 0 && a.parse::<std::net::IpAddr>().is_ok())
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 /// Все правила — пересылаются в Xray целиком при каждой правке (`xray api adrules` без -append).
 pub fn rules(s: &Settings, busy: &[u16]) -> Vec<Value> {
     let mut r = Vec::new();
     let tun = s.needs_tun();
+    // Шифрованный DNS Shuntway через выход: вход dns-up-<выход> → этот выход.
+    for id in s.dns_exits() {
+        if s.dns_up.contains_key(&id) {
+            r.push(json!({ "ruleTag": format!("dns-up {id}"), "inboundTag": [dns_up_tag(&id)], "outboundTag": id }));
+        }
+    }
     let default = if s.mode.uses_vpn() { s.vpn_tag() } else { DIRECT.to_string() };
     let ports: Vec<&Port> = live_ports(s, busy).collect();
     // Порт для всей сети не пускает соседей к самому ноутбуку (API Xray, WSL, локальные серверы).
@@ -219,14 +349,31 @@ pub fn rules(s: &Settings, busy: &[u16]) -> Vec<Value> {
         let mut me = vec!["self/".to_string()];
         me.extend(self_exe());
         r.push(json!({ "ruleTag": "self", "inboundTag": [TUN_TAG], "process": me, "outboundTag": DIRECT }));
-        if s.mode.uses_vpn() {
+        if s.needs_dns() && s.dns_port != 0 {
+            // DNS программ — в DNS Shuntway: там решается, как спрашивать (как Windows или через выход) и какие адреса
+            // у сайтов из списка. Сама Shuntway выше (правило self) — её запросы к DNS-серверам идут напрямую.
+            r.push(json!({ "ruleTag": "dns", "inboundTag": [TUN_TAG], "port": "53", "outboundTag": DNS_SW }));
+        } else if s.mode.uses_vpn() {
             r.push(json!({ "ruleTag": "dns", "inboundTag": [TUN_TAG], "port": "53", "outboundTag": DNS_OUT }));
         }
         push(s, &mut r, json!({ "ruleTag": "dns-internal", "inboundTag": [DNS_IN], "outboundTag": default }));
         r.push(json!({ "ruleTag": "lan", "inboundTag": [TUN_TAG], "ip": LAN, "outboundTag": DIRECT }));
+        // Программа сама подключается ровно к тому серверу и порту, через который идёт её выход (выход VPN — прокси
+        // NL:8000, а программа сама ходит на NL:8000): «через NL на NL» невозможно — прямо на него. Тот же адрес с
+        // другим портом и всё остальное — по правилам режима. Сервер, записанный доменом, сюда не попадает.
+        for (ip, port) in exit_servers(s) {
+            r.push(json!({ "ruleTag": format!("exit-server {ip}:{port}"), "inboundTag": [TUN_TAG], "ip": [ip], "port": port.to_string(), "outboundTag": DIRECT }));
+        }
+        // «Не давать программам обходить DNS Shuntway»: пока есть правила сайтов, шифрованный DNS известных серверов —
+        // в блок (браузер вернётся к обычному DNS, то есть к Shuntway). Сама Shuntway — выше (правило self).
+        if s.block_dns_bypass && s.needs_dns() && s.mode.uses_rules() && !s.sites.is_empty() {
+            r.push(json!({ "ruleTag": "dns-bypass", "inboundTag": [TUN_TAG], "ip": DOH_SERVERS, "port": "443,853", "outboundTag": BLOCK }));
+        }
     }
+    // Программы с ярлыком — как порты: в «Всё через VPN» — через выход VPN, иначе — через свой выход.
+    let launches: Vec<(&crate::model::Program, u16)> = s.launch_ports().filter(|(_, n)| !busy.contains(n)).collect();
     if s.mode == Mode::AllVpn {
-        let tags: Vec<String> = ports.iter().map(|p| port_tag(p)).collect();
+        let tags: Vec<String> = ports.iter().map(|p| port_tag(p)).chain(launches.iter().map(|(_, n)| launch_tag(*n))).collect();
         if !tags.is_empty() {
             push(s, &mut r, json!({ "ruleTag": "ports", "inboundTag": tags, "outboundTag": default }));
         }
@@ -234,8 +381,11 @@ pub fn rules(s: &Settings, busy: &[u16]) -> Vec<Value> {
         for p in &ports {
             push(s, &mut r, json!({ "ruleTag": format!("port {}", p.port), "inboundTag": [port_tag(p)], "outboundTag": s.out_tag(&p.target) }));
         }
+        for (p, n) in &launches {
+            push(s, &mut r, json!({ "ruleTag": format!("launch {}", p.name), "inboundTag": [launch_tag(*n)], "outboundTag": s.out_tag(&p.target) }));
+        }
         if tun && s.mode.uses_rules() {
-            for p in &s.programs {
+            for p in s.intercepted() {
                 let process = p.xray_process();
                 if process.is_empty() {
                     continue;
@@ -254,9 +404,9 @@ pub fn rules(s: &Settings, busy: &[u16]) -> Vec<Value> {
 pub fn full_config(s: &Settings, caps: Caps, busy: &[u16]) -> Value {
     let mut c = json!({
         "log": { "loglevel": "warning", "access": "none" },
-        "api": { "tag": "api", "listen": format!("127.0.0.1:{}", s.api_port), "services": ["RoutingService"] },
+        "api": { "tag": "api", "listen": format!("127.0.0.1:{}", s.api_port), "services": ["RoutingService", "HandlerService"] },
         "inbounds": inbounds(s, caps, busy),
-        "outbounds": outbounds(s),
+        "outbounds": outbounds(s, busy),
         "routing": { "domainStrategy": "AsIs", "rules": rules(s, busy) }
     });
     if s.needs_tun() {
@@ -282,10 +432,10 @@ pub mod tests {
 
     pub fn sample() -> Settings {
         let mut s = Settings::first_run();
-        s.groups[0].proxies.push(Proxy { id: "nl".into(), name: String::new(), kind: http("203.0.113.10", 8001), check: None });
+        s.groups[0].proxies.push(Proxy { id: "nl".into(), name: String::new(), kind: http("203.0.113.10", 8001), check: None, gone: false });
         s.groups[0].proxies.push(Proxy {
             id: "nls".into(), name: String::new(),
-            kind: ProxyKind::Socks(ProxyServer { address: "203.0.113.10".into(), port: 8001, ..Default::default() }), check: None,
+            kind: ProxyKind::Socks(ProxyServer { address: "203.0.113.10".into(), port: 8001, ..Default::default() }), check: None, gone: false,
         });
         // VLESS + Reality + XHTTP с лимитами XMUX из ссылки (extra) — проверяется и живым Xray (`run -test`).
         s.groups[0].proxies.push(Proxy {
@@ -298,13 +448,13 @@ pub mod tests {
                 extra: serde_json::json!({ "xmux": { "maxConnections": 2, "cMaxReuseTimes": 0, "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000" } }),
                 ..Default::default()
             }),
-            check: None,
+            check: None, gone: false,
         });
-        s.groups.push(Group { id: "g2".into(), name: "GitHub".into(), proxies: (1..=500).map(|i| Proxy { id: format!("gh{i}"), name: String::new(), kind: http("203.0.113.10", 8000 + i as u16), check: None }).collect() });
+        s.groups.push(Group { id: "g2".into(), name: "GitHub".into(), proxies: (1..=500).map(|i| Proxy { id: format!("gh{i}"), name: String::new(), kind: http("203.0.113.10", 8000 + i as u16), check: None, gone: false }).collect(), ..Default::default() });
         s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: "Browser".into(), target: Target::Proxy("nl".into()), sites: false });
         s.ports.push(Port { listen: "127.0.0.1".into(), port: 18120, name: "Browser 2".into(), target: Target::Proxy("gh7".into()), sites: true });
-        s.programs.push(Program { name: "Battle.net".into(), root: r"C:\Games\Battle.net".into(), files: vec![], target: Target::Proxy("nls".into()) });
-        s.programs.push(Program { name: "Discord".into(), root: String::new(), files: vec![r"C:\D\Discord.exe".into()], target: Target::Port(18119) });
+        s.programs.push(Program { name: "Battle.net".into(), root: r"C:\Games\Battle.net".into(), files: vec![], target: Target::Proxy("nls".into()), launch: None });
+        s.programs.push(Program { name: "Discord".into(), root: String::new(), files: vec![r"C:\D\Discord.exe".into()], target: Target::Port(18119), launch: None });
         s.sites.push(Site { domain: "github.com".into(), extra: vec!["140.82.112.0/20".into()], target: Target::Proxy("gh1".into()) });
         s.sites.push(Site { domain: "sberbank.ru".into(), extra: vec![], target: Target::Direct });
         s.vpn = Some("nls".into());
@@ -318,6 +468,89 @@ pub mod tests {
 
     fn find<'a>(rules: &'a [Value], tag: &str) -> &'a Value {
         rules.iter().find(|r| r["ruleTag"] == tag).unwrap_or_else(|| panic!("{tag} нет в {:?}", tags(rules)))
+    }
+
+    #[test]
+    fn direct_retries_fast_only_with_full_capture() {
+        let maxrt = |s: &Settings| {
+            let o = outbounds(s, &[]);
+            let d = o.iter().find(|x| x["tag"] == DIRECT).unwrap().clone();
+            d["streamSettings"]["sockopt"]["customSockopt"][0]["value"].as_str().map(String::from)
+        };
+        let mut s = sample();
+        s.mode = Mode::PortsPrograms;
+        assert_eq!(maxrt(&s).as_deref(), Some("3"), "программы под перехватом — перехват всего");
+        s.mode = Mode::AllExcept;
+        assert_eq!(maxrt(&s).as_deref(), Some("3"));
+        s.mode = Mode::PortsOnly;
+        assert_eq!(maxrt(&s), None, "без перехвата — как обычно");
+        s.mode = Mode::PortsPrograms;
+        s.programs.clear();
+        assert!(s.routes_only());
+        assert_eq!(maxrt(&s), None, "только сайты — прямой трафик мимо Xray");
+    }
+
+    #[test]
+    fn launch_app_gets_own_port_not_interception() {
+        let mut s = sample();
+        s.mode = Mode::PortsPrograms;
+        s.programs.clear();
+        s.programs.push(Program {
+            name: "Editor".into(),
+            root: r"C:\Ed".into(),
+            files: vec![],
+            target: Target::Proxy("nl".into()),
+            launch: Some(crate::model::Launch { exe: r"C:\Ed\Editor.exe".into(), chromium: true, port: 28100, start_menu: false }),
+        });
+        // Ярлык не включает перехват всего: остаются только сайты (маршрутами).
+        assert!(s.routes_only());
+        let ins = inbounds(&s, Caps::default(), &[]);
+        let l = ins.iter().find(|i| i["tag"] == launch_tag(28100)).expect("вход программы");
+        assert_eq!((l["listen"].as_str(), l["port"].as_u64()), (Some("127.0.0.1"), Some(28100)));
+        let r = rules(&s, &[]);
+        assert_eq!(find(&r, "launch Editor")["outboundTag"], "nl");
+        assert!(!tags(&r).iter().any(|t| t == "program Editor"), "не правило перехвата");
+        // В «Только порты» — тоже работает (как порт), в «Всё через VPN» — через выход VPN.
+        s.mode = Mode::PortsOnly;
+        assert!(!s.needs_tun());
+        assert_eq!(find(&rules(&s, &[]), "launch Editor")["outboundTag"], "nl");
+        s.mode = Mode::AllVpn;
+        assert!(find(&rules(&s, &[]), "ports")["inboundTag"].as_array().unwrap().iter().any(|t| t == &json!(launch_tag(28100))));
+        // Занятый порт — входа нет (Xray не падает целиком).
+        assert!(!inbounds(&s, Caps::default(), &[28100]).iter().any(|i| i["tag"] == launch_tag(28100)));
+    }
+
+    #[test]
+    fn sites_only_capture_has_no_default_route() {
+        let mut s = sample();
+        s.mode = Mode::PortsPrograms;
+        // С программами — перехват всего (маршрут на всё).
+        assert!(!s.routes_only());
+        let tun = |s: &Settings| inbounds(s, Caps { ipv6: true }, &[]).into_iter().find(|i| i["tag"] == TUN_TAG).unwrap();
+        assert_eq!(tun(&s)["settings"]["autoSystemRoutingTable"][0], "0.0.0.0/0");
+        // Только сайты — маршрутов на всё нет, DNS адаптера — Shuntway, правила сайтов есть.
+        s.programs.clear();
+        assert!(s.routes_only());
+        let t = tun(&s);
+        assert!(t["settings"].get("autoSystemRoutingTable").is_none(), "{t}");
+        assert_eq!(t["settings"]["dns"][0], TUN_DNS);
+        assert!(tags(&rules(&s, &[])).iter().any(|x| x == "site github.com"));
+        // Адреса для маршрутов: подсеть из сайта и адреса из ответов DNS; IPv6 — только если он есть у перехвата.
+        s.site_ips.entry("github.com".into()).or_default().extend(["140.82.121.4".to_string(), "2001:db8::1".to_string()]);
+        let v4: Vec<String> = s.site_nets(false).iter().map(|(ip, n)| format!("{ip}/{n}")).collect();
+        assert_eq!(v4, ["140.82.112.0/20", "140.82.121.4/32"]);
+        assert!(s.site_nets(true).contains(&("2001:db8::1".parse().unwrap(), 128)));
+        // Постоянная защита пускает в сеть только перехват — тогда перехват всего, как раньше.
+        s.firewall = true;
+        assert!(!s.routes_only());
+        assert_eq!(tun(&s)["settings"]["autoSystemRoutingTable"][0], "0.0.0.0/0");
+        s.firewall = false;
+        // «Всё, кроме…» и пустой список сайтов — не этот случай.
+        s.mode = Mode::AllExcept;
+        assert!(!s.routes_only());
+        s.mode = Mode::PortsPrograms;
+        s.sites.clear();
+        assert!(!s.routes_only());
     }
 
     #[test]
@@ -379,8 +612,99 @@ pub mod tests {
         assert_eq!(find(&r, "site sberbank.ru")["outboundTag"], DIRECT);
         let ins = inbounds(&s, Caps::default(), &[]);
         let tun = ins.iter().find(|i| i["tag"] == TUN_TAG).unwrap();
-        assert_eq!(tun["settings"]["dns"][0], "1.1.1.1");
+        assert_eq!(tun["settings"]["dns"][0], TUN_DNS);
+        assert_eq!(tun["settings"]["gateway"][0], TUN_NET);
+        assert!(tun.get("sniffing").is_none(), "угадывания нет — адрес назначения не подменяется");
         assert!(tun["settings"].get("autoSystemWfpBlockLeak").is_none(), "брандмауэр/WFP не трогаем");
+    }
+
+    /// Сервер с портом — ещё и выход VPN (двойной клик): в «Всё, кроме…» порт другого сервера идёт через свой,
+    /// а в «Всё через VPN» все порты — через выбранный (так задумано, пользователь 30.11).
+    #[test]
+    fn port_exit_vs_vpn_exit_by_mode() {
+        let mut s = sample();
+        s.vpn = Some("nl".into());
+        s.mode = Mode::AllExcept;
+        let r = rules(&s, &[]);
+        assert_eq!(find(&r, "port 18119")["outboundTag"], "nl");
+        assert_eq!(find(&r, "port 18120")["outboundTag"], "gh7");
+        assert_eq!(find(&r, "rest")["outboundTag"], "nl");
+        s.mode = Mode::AllVpn;
+        let r = rules(&s, &[]);
+        assert_eq!(find(&r, "ports")["outboundTag"], "nl");
+        assert_eq!(find(&r, "rest")["outboundTag"], "nl");
+    }
+
+    /// DNS из перехвата — в DNS Shuntway; входы к выходам для шифрованного DNS; адреса сайтов из ответов — в правило.
+    /// Xray принимает такой конфиг (`run -test`, если Xray есть).
+    #[test]
+    fn dns_forwarding_config() {
+        let mut s = sample();
+        s.mode = Mode::PortsPrograms;
+        s.dns_port = 53530;
+        s.dns_up.insert("gh1".into(), 40001);
+        s.site_ips.insert("github.com".into(), ["140.82.121.3".to_string()].into_iter().collect());
+        assert!(s.needs_dns());
+        assert_eq!(s.dns_exits(), ["gh1"]);
+        let r = rules(&s, &[]);
+        assert_eq!(find(&r, "dns")["outboundTag"], DNS_SW);
+        assert_eq!(find(&r, "dns-up gh1")["outboundTag"], "gh1");
+        let ip = find(&r, "site-ip github.com");
+        assert!(ip["ip"].as_array().unwrap().iter().any(|x| x == "140.82.121.3"));
+        let pos = |t: &str| tags(&r).iter().position(|x| x == t).unwrap();
+        assert!(pos("self") < pos("dns"), "запросы самой Shuntway к DNS-серверам — напрямую, раньше перехвата DNS");
+        let c = full_config(&s, Caps::default(), &[]);
+        let tun = c["inbounds"].as_array().unwrap().iter().find(|i| i["tag"] == TUN_TAG).unwrap().clone();
+        assert_eq!(tun["settings"]["dns"][0], TUN_DNS);
+        assert!(c["inbounds"].as_array().unwrap().iter().any(|i| i["tag"] == "dns-up-gh1" && i["port"] == 40001));
+        assert!(c["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == DNS_SW && o["settings"]["redirect"] == "127.0.0.1:53530"));
+        // Без правил сайтов в «Порты и программы» DNS не трогается.
+        s.sites.clear();
+        assert!(!s.needs_dns());
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let xray = std::path::PathBuf::from(format!(r"{local}\Shuntway\core\26.11.9\xray.exe"));
+        if xray.exists() {
+            let f = std::env::temp_dir().join("shuntway-dns-config.json");
+            std::fs::write(&f, serde_json::to_string_pretty(&c).unwrap()).unwrap();
+            let out = std::process::Command::new(&xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
+            let _ = std::fs::remove_file(&f);
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            assert!(text.contains("Configuration OK"), "{text}");
+        }
+    }
+
+    /// «Всё через VPN»: соединение программы ровно на сервер и порт выхода VPN — прямо на него (через себя же
+    /// нельзя); тот же адрес с другим портом — через VPN, как всё.
+    #[test]
+    fn exit_server_same_port_goes_direct() {
+        let mut s = sample();
+        s.mode = Mode::AllVpn;
+        s.vpn = Some("nl".into()); // HTTP 203.0.113.10:8001
+        let r = rules(&s, &[]);
+        let x = find(&r, "exit-server 203.0.113.10:8001");
+        assert_eq!((x["outboundTag"].as_str(), x["port"].as_str(), x["ip"][0].as_str()), (Some(DIRECT), Some("8001"), Some("203.0.113.10")));
+        let pos = |tag: &str| tags(&r).iter().position(|t| t == tag).unwrap();
+        assert!(pos("exit-server 203.0.113.10:8001") < pos("rest"));
+        assert_eq!(tags(&r).iter().filter(|t| t.starts_with("exit-server")).count(), 1, "только выход VPN");
+        assert!(!tags(&r).contains(&"dns-bypass".to_string()), "во «Всё через VPN» сайтов нет — блок не нужен");
+        s.mode = Mode::PortsOnly;
+        assert!(!tags(&rules(&s, &[])).iter().any(|t| t.starts_with("exit-server")));
+    }
+
+    /// Пока есть правила сайтов и включена настройка — шифрованный DNS известных серверов в блок; выключили — нет.
+    #[test]
+    fn dns_bypass_block() {
+        let mut s = sample();
+        s.mode = Mode::PortsPrograms;
+        assert!(s.block_dns_bypass);
+        let r = rules(&s, &[]);
+        let b = find(&r, "dns-bypass");
+        assert_eq!(b["outboundTag"], BLOCK);
+        assert!(b["ip"].as_array().unwrap().iter().any(|x| x == "1.1.1.1"));
+        let pos = |r: &[Value], tag: &str| tags(r).iter().position(|t| t == tag).unwrap();
+        assert!(pos(&r, "self") < pos(&r, "dns-bypass"), "сама Shuntway — до блока");
+        s.block_dns_bypass = false;
+        assert!(!tags(&rules(&s, &[])).contains(&"dns-bypass".to_string()));
     }
 
     #[test]
@@ -396,7 +720,24 @@ pub mod tests {
         assert_eq!(find(&r, "rest")["outboundTag"], "nls");
         // nls — SOCKS5: UDP не режется.
         assert!(!t.contains(&"rest udp".to_string()));
-        assert_eq!(outbounds(&s).iter().filter(|o| o["protocol"] == "http" || o["protocol"] == "socks").count(), 502);
+        // В Xray — только используемый выход VPN, а не все 502 прокси.
+        assert_eq!(outbounds(&s, &[]).iter().filter(|o| o["protocol"] == "http" || o["protocol"] == "socks").count(), 1);
+    }
+
+    /// В Xray — только прокси, на которые ведут правила; остальные (сотни серверов подписок) не грузятся.
+    #[test]
+    fn only_used_outbounds() {
+        let mut s = sample();
+        s.mode = Mode::PortsOnly;
+        let tags: Vec<String> = outbounds(&s, &[]).iter().map(|o| o["tag"].as_str().unwrap().to_string()).collect();
+        assert_eq!(tags, ["direct", "block", "nl", "gh7"], "порты 18119 → nl, 18120 → gh7");
+        // Занятый порт не открыт — и его выход не нужен.
+        let tags: Vec<String> = outbounds(&s, &[18120]).iter().map(|o| o["tag"].as_str().unwrap().to_string()).collect();
+        assert_eq!(tags, ["direct", "block", "nl"]);
+        // Программы и сайты — только в режимах с перехватом.
+        s.mode = Mode::PortsPrograms;
+        let used = used_proxies(&s, &[]);
+        assert!(used.contains("nls") && used.contains("gh1"), "{used:?}");
     }
 
     #[test]
@@ -450,8 +791,10 @@ pub mod tests {
 
     #[test]
     fn xhttp_extra_passed() {
-        let s = sample();
-        let o = outbounds(&s).into_iter().find(|o| o["tag"] == "nlx").expect("выход VLESS");
+        let mut s = sample();
+        s.vpn = Some("nlx".into());
+        s.mode = Mode::AllVpn;
+        let o = outbounds(&s, &[]).into_iter().find(|o| o["tag"] == "nlx").expect("выход VLESS");
         let x = &o["streamSettings"]["xhttpSettings"];
         assert_eq!(x["path"], "/up");
         assert_eq!(x["mode"], "stream-one");
@@ -476,7 +819,7 @@ pub mod tests {
             std::fs::write(kind_out, serde_json::to_string(&p.kind).unwrap()).unwrap();
         }
         let mut s = Settings::first_run();
-        s.groups[0].proxies.push(Proxy { id: "t".into(), name: p.name, kind: p.kind, check: None });
+        s.groups[0].proxies.push(Proxy { id: "t".into(), name: p.name, kind: p.kind, check: None, gone: false });
         s.ports.push(Port { listen: "127.0.0.1".into(), port: 18118, name: "test".into(), target: Target::Proxy("t".into()), sites: false });
         s.mode = Mode::PortsOnly;
         s.enabled = true;
@@ -507,4 +850,184 @@ pub mod tests {
             }
         }
     }
+
+    #[test]
+    fn vless_fragment() {
+        let mut v = Vless { address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(), security: "reality".into(), sni: "example.org".into(), public_key: "K".into(), ..Default::default() };
+        assert!(vless_outbound("t", &v)["streamSettings"].get("finalmask").is_none());
+        v.fragment = true;
+        assert_eq!(vless_outbound("t", &v)["streamSettings"]["finalmask"]["tcp"][0]["settings"]["packets"], "tlshello");
+        v.security = "none".into();
+        assert!(vless_outbound("t", &v)["streamSettings"].get("finalmask").is_none(), "без TLS дробить нечего");
+    }
+
+    #[test]
+    fn vless_outbound_encryption() {
+        let mut v = Vless { address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(), security: "none".into(), ..Default::default() };
+        assert_eq!(vless_outbound("t", &v)["settings"]["vnext"][0]["users"][0]["encryption"], "none");
+        v.encryption = "none".into();
+        assert_eq!(vless_outbound("t", &v)["settings"]["vnext"][0]["users"][0]["encryption"], "none");
+        v.encryption = "mlkem768x25519plus.native.0rtt.TESTKEY".into();
+        assert_eq!(vless_outbound("t", &v)["settings"]["vnext"][0]["users"][0]["encryption"], "mlkem768x25519plus.native.0rtt.TESTKEY");
+    }
+
+    #[test]
+    fn vless_outbound_reality_pqv() {
+        let mut v = Vless {
+            address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(),
+            security: "reality".into(), sni: "example.org".into(), public_key: "KEY".into(),
+            ..Default::default()
+        };
+        assert!(vless_outbound("t", &v)["streamSettings"]["realitySettings"].get("mldsa65Verify").is_none());
+        v.pqv = "MLDSA_VERIFY".into();
+        assert_eq!(vless_outbound("t", &v)["streamSettings"]["realitySettings"]["mldsa65Verify"], "MLDSA_VERIFY");
+    }
+
+    #[test]
+    fn vless_outbound_tls_ech_pcs_vcn() {
+        let mut v = Vless {
+            address: "example.org".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(),
+            security: "tls".into(), sni: "example.org".into(),
+            ..Default::default()
+        };
+        let t0 = &vless_outbound("t", &v)["streamSettings"]["tlsSettings"];
+        assert!(t0.get("echConfigList").is_none());
+        assert!(t0.get("pinnedPeerCertSha256").is_none());
+        assert!(t0.get("verifyPeerCertByName").is_none());
+        v.ech = "ECHCFG".into();
+        v.pcs = "SHA256HEX".into();
+        v.vcn = "cert.example.org".into();
+        let o = vless_outbound("t", &v);
+        let t1 = &o["streamSettings"]["tlsSettings"];
+        assert_eq!(t1["echConfigList"], "ECHCFG");
+        assert_eq!(t1["pinnedPeerCertSha256"], "SHA256HEX");
+        assert_eq!(t1["verifyPeerCertByName"], "cert.example.org");
+    }
+
+    #[test]
+    fn vless_outbound_grpc_params() {
+        let mut v = Vless {
+            address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(),
+            network: "grpc".into(), security: "tls".into(), sni: "example.org".into(),
+            path: "my.Service".into(),
+            ..Default::default()
+        };
+        let g0 = &vless_outbound("t", &v)["streamSettings"]["grpcSettings"];
+        assert_eq!(g0["serviceName"], "my.Service");
+        assert!(g0.get("authority").is_none());
+        assert!(g0.get("multiMode").is_none());
+        v.authority = "auth.example.org".into();
+        v.mode = "multi".into();
+        let o = vless_outbound("t", &v);
+        let g1 = &o["streamSettings"]["grpcSettings"];
+        assert_eq!(g1["serviceName"], "my.Service");
+        assert_eq!(g1["authority"], "auth.example.org");
+        assert_eq!(g1["multiMode"], true);
+    }
+
+    #[test]
+    fn vless_outbound_httpupgrade() {
+        let v = Vless {
+            address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(),
+            network: "httpupgrade".into(), security: "tls".into(), sni: "example.org".into(),
+            path: "/hu".into(), host: "cdn.example.org".into(),
+            ..Default::default()
+        };
+        let o = vless_outbound("t", &v);
+        assert_eq!(o["streamSettings"]["network"], "httpupgrade");
+        assert_eq!(o["streamSettings"]["httpupgradeSettings"]["path"], "/hu");
+        assert_eq!(o["streamSettings"]["httpupgradeSettings"]["host"], "cdn.example.org");
+    }
+
+    #[test]
+    fn vless_outbound_raw_to_tcp() {
+        let v = Vless {
+            address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(),
+            network: "raw".into(), security: "none".into(),
+            ..Default::default()
+        };
+        assert_eq!(vless_outbound("t", &v)["streamSettings"]["network"], "tcp");
+    }
+
+    #[test]
+    fn xray_accepts_vless_variants() {
+        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let xray = std::path::PathBuf::from(format!(r"{local}\Shuntway\core\26.11.9\xray.exe"));
+        if !xray.exists() {
+            return;
+        }
+        // Выход `xray mldsa65` (одноразовый тестовый ключ, не боевой).
+        let mldsa = std::process::Command::new(&xray).arg("mldsa65").output().unwrap();
+        let verify = String::from_utf8_lossy(&mldsa.stdout)
+            .lines()
+            .find_map(|l| l.strip_prefix("Verify: "))
+            .expect("xray mldsa65 Verify")
+            .trim()
+            .to_string();
+        let enc_out = std::process::Command::new(&xray).arg("vlessenc").output().unwrap();
+        let enc_str = String::from_utf8_lossy(&enc_out.stdout)
+            .lines()
+            .filter_map(|l| l.strip_prefix("\"encryption\": \""))
+            .find_map(|l| l.strip_suffix('"'))
+            .expect("xray vlessenc encryption")
+            .to_string();
+
+        let id = "11111111-2222-3333-4444-555555555555";
+        let cases = [
+            ("reality-pqv", Vless {
+                address: "203.0.113.10".into(), port: 443, id: id.into(),
+                network: "tcp".into(), security: "reality".into(), sni: "example.org".into(),
+                public_key: "K5vjuazZEU39lgfESGG0Bs9htZZ2PSiYIsRgqMKHTXU".into(), short_id: "ab12".into(),
+                pqv: verify, fragment: true, ..Default::default()
+            }),
+            ("tls-ech-pcs", Vless {
+                address: "example.org".into(), port: 443, id: id.into(),
+                network: "tcp".into(), security: "tls".into(), sni: "example.org".into(),
+                ech: "AEn+DQBFKwAgACAB".into(),
+                pcs: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                ..Default::default()
+            }),
+            ("grpc-authority-multi", Vless {
+                address: "203.0.113.10".into(), port: 443, id: id.into(),
+                network: "grpc".into(), security: "tls".into(), sni: "example.org".into(),
+                path: "my.Service".into(), authority: "auth.example.org".into(), mode: "multi".into(),
+                ..Default::default()
+            }),
+            ("httpupgrade", Vless {
+                address: "203.0.113.10".into(), port: 443, id: id.into(),
+                network: "httpupgrade".into(), security: "tls".into(), sni: "example.org".into(),
+                path: "/hu".into(), host: "cdn.example.org".into(),
+                ..Default::default()
+            }),
+            ("vless-encryption", Vless {
+                address: "203.0.113.10".into(), port: 443, id: id.into(),
+                network: "tcp".into(), security: "none".into(), encryption: enc_str,
+                ..Default::default()
+            }),
+        ];
+
+        let dir = std::env::temp_dir().join("shuntway-vless-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, v) in cases {
+            let mut s = Settings::first_run();
+            s.mode = Mode::PortsOnly;
+            s.groups[0].proxies.push(Proxy { id: "v".into(), name: String::new(), kind: ProxyKind::Vless(v), check: None, gone: false });
+            s.ports.push(Port { listen: "127.0.0.1".into(), port: 18118, name: "t".into(), target: Target::Proxy("v".into()), sites: false });
+            let f = dir.join(format!("{name}.json"));
+            std::fs::write(&f, serde_json::to_string_pretty(&full_config(&s, Caps::default(), &[])).unwrap()).unwrap();
+            let out = std::process::Command::new(&xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            println!("=== {name} ===\n{}", text.trim());
+            assert!(out.status.success() && text.contains("Configuration OK"), "{name}: {text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Защита от утечек пропускает трафик через адаптер перехвата по его сети — она должна совпадать с `TUN_NET`.
+#[cfg(test)]
+#[test]
+fn firewall_knows_tun_net() {
+    let net = TUN_NET.split('/').next().unwrap().rsplit_once('.').unwrap().0;
+    assert!(crate::firewall::tun_v4().starts_with(net), "{} vs {TUN_NET}", crate::firewall::tun_v4());
 }

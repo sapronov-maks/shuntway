@@ -65,16 +65,26 @@ fn parse_vless(rest: &str) -> Result<Parsed, String> {
         let (k, val) = pair.split_once('=').unwrap_or((pair, ""));
         let val = decode(val);
         match k {
-            "type" => v.network = val,
+            "type" => v.network = if val == "raw" { "tcp".into() } else { val },
             "security" => v.security = val,
+            "encryption" => v.encryption = val,
             "flow" => v.flow = val,
             "sni" | "serverName" => v.sni = val,
             "fp" => v.fingerprint = val,
             "pbk" => v.public_key = val,
             "sid" => v.short_id = val,
             "spx" => v.spider_x = val,
-            "path" => v.path = val,
+            "pqv" => v.pqv = val,
+            "ech" => v.ech = val,
+            "pcs" => v.pcs = val,
+            "vcn" => v.vcn = val,
+            "path" | "serviceName" => {
+                if !val.is_empty() || v.path.is_empty() {
+                    v.path = val;
+                }
+            }
             "host" => v.host = val,
+            "authority" => v.authority = val,
             "mode" => v.mode = val,
             "alpn" => v.alpn = val,
             "extra" => extra = val,
@@ -179,5 +189,56 @@ mod tests {
         let p = parse_link("socks://dTpw@[::1]:1080").unwrap();
         let ProxyKind::Socks(s) = p.kind else { panic!() };
         assert_eq!((s.user.as_str(), s.pass.as_str(), s.address.as_str()), ("u", "p", "::1"));
+    }
+
+    #[test]
+    fn vless_encryption() {
+        let enc = "mlkem768x25519plus.native.1rtt.TESTKEY";
+        let p = parse_link(&format!("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?encryption={enc}&type=tcp")).unwrap();
+        let ProxyKind::Vless(v) = p.kind else { panic!() };
+        assert_eq!(v.encryption, enc);
+    }
+
+    #[test]
+    fn vless_reality_pqv() {
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=reality&sni=example.org&pbk=KEY&pqv=MLDSA_VERIFY_KEY").unwrap();
+        let ProxyKind::Vless(v) = p.kind else { panic!() };
+        assert_eq!(v.pqv, "MLDSA_VERIFY_KEY");
+    }
+
+    #[test]
+    fn vless_tls_ech_pcs_vcn() {
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@example.org:443?security=tls&sni=example.org&ech=ECHCFG&pcs=SHA256HEX&vcn=cert.example.org").unwrap();
+        let ProxyKind::Vless(v) = p.kind else { panic!() };
+        assert_eq!(v.ech, "ECHCFG");
+        assert_eq!(v.pcs, "SHA256HEX");
+        assert_eq!(v.vcn, "cert.example.org");
+    }
+
+    #[test]
+    fn vless_grpc_params() {
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=grpc&security=tls&sni=example.org&serviceName=my.Service&authority=auth.example.org&mode=multi&path=").unwrap();
+        let ProxyKind::Vless(v) = p.kind else { panic!() };
+        assert_eq!(v.network, "grpc");
+        assert_eq!(v.path, "my.Service");
+        assert_eq!(v.authority, "auth.example.org");
+        assert_eq!(v.mode, "multi");
+    }
+
+    #[test]
+    fn vless_httpupgrade() {
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=httpupgrade&security=tls&sni=example.org&path=%2Fws&host=cdn.example.org").unwrap();
+        let ProxyKind::Vless(v) = p.kind else { panic!() };
+        assert_eq!(v.network, "httpupgrade");
+        assert_eq!(v.path, "/ws");
+        assert_eq!(v.host, "cdn.example.org");
+    }
+
+    #[test]
+    fn vless_raw_to_tcp() {
+        let p = parse_link("vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?type=raw&security=reality&sni=example.org&pbk=KEY&flow=xtls-rprx-vision").unwrap();
+        let ProxyKind::Vless(v) = p.kind else { panic!() };
+        assert_eq!(v.network, "tcp");
+        assert_eq!(v.flow, "xtls-rprx-vision");
     }
 }

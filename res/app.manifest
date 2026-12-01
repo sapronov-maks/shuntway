@@ -5,7 +5,7 @@
     <security>
       <requestedPrivileges>
         <!-- TUN и брандмауэр требуют прав; у пользователя права поднимаются молча -->
-        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>

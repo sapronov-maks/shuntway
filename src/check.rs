@@ -212,7 +212,7 @@ fn finish(r: Result<(String, u32), String>) -> (Check, Option<String>) {
         if ip.is_empty() { Err(t!("response without IP", "ответ без IP").to_string()) } else { Ok((ip, loc, colo, ms)) }
     });
     match r {
-        Ok((exit_ip, country, colo, ms)) => (Check { ok: true, ms, exit_ip, country, colo, at }, None),
+        Ok((exit_ip, country, colo, ms)) => (Check { ok: true, ms, exit_ip, country, colo, at, light: false, ipv6: None }, None),
         Err(e) => (Check { ok: false, at, ..Default::default() }, Some(e)),
     }
 }
@@ -224,9 +224,43 @@ pub fn proxy(kind: &ProxyKind) -> (Check, Option<String>) {
         ProxyKind::Http(s) if s.tls => Err(t!("HTTPS proxy is checked via port", "HTTPS-прокси проверяется через порт").into()),
         ProxyKind::Http(s) => via_http(&s.address, s.port, &s.user, &s.pass),
         ProxyKind::Socks(s) => via_socks(&s.address, s.port, &s.user, &s.pass),
-        ProxyKind::Vless(_) => Err(t!("VLESS is checked via Xray only", "VLESS проверяется только через Xray").into()),
+        ProxyKind::Vless(_) | ProxyKind::Xray(_) => Err(t!("VLESS is checked via Xray only", "VLESS проверяется только через Xray").into()),
     };
     finish(r)
+}
+
+/// Лёгкая проверка: только подключение к самому серверу (жив ли и как далеко), без запроса через него. Не видит,
+/// если сервер отвечает, а прокси на нём не работает. Адрес выхода и страна не меняются (`Check::light`).
+pub fn reach(kind: &ProxyKind) -> (Check, Option<String>) {
+    let at = crate::core::clock()[..5].to_string();
+    // Сначала адреса (DNS — не в счёт отклика), потом подключение — к каждому по очереди, как делает сама
+    // Windows: недоступный IPv6 не даёт ложного «не отвечает», если IPv4 работает.
+    let r = kind.endpoint().to_socket_addrs().map_err(|e| short_err(&e.to_string())).and_then(|addrs| {
+        let mut last = t!("address not found", "адрес не найден").to_string();
+        for a in addrs {
+            let start = Instant::now();
+            match TcpStream::connect_timeout(&a, Duration::from_secs(4)) {
+                Ok(_) => return Ok(start.elapsed().as_millis() as u32),
+                Err(e) => last = short_err(&e.to_string()),
+            }
+        }
+        Err(last)
+    });
+    match r {
+        Ok(ms) => (Check { ok: true, ms, at, light: true, ..Default::default() }, None),
+        Err(e) => (Check { ok: false, at, light: true, ..Default::default() }, Some(e)),
+    }
+}
+
+/// Умеет ли прокси IPv6: запрос через него к IPv6-адресу Cloudflare (до 3 с). `proxy` — `http://…` или `socks5://…`.
+pub fn ipv6_via(proxy: &str) -> bool {
+    let Ok(p) = ureq::Proxy::new(proxy) else { return false };
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).proxy(p).user_agent("curl/8").build();
+    let Ok(r) = agent.get("https://[2606:4700:4700::1111]/cdn-cgi/trace").call() else { return false };
+    let mut body = String::new();
+    let _ = r.into_reader().take(4096).read_to_string(&mut body);
+    // Вышли по IPv6 — в ответе адрес выхода с двоеточиями.
+    body.lines().any(|l| l.strip_prefix("ip=").is_some_and(|ip| ip.contains(':')))
 }
 
 /// Проверка всей цепочки: `127.0.0.1:порт` → Xray → прокси → интернет.
@@ -261,7 +295,7 @@ pub enum How {
     TempXray(std::path::PathBuf, Box<ProxyKind>),
 }
 
-fn many_with<T, C, F>(items: Vec<(String, T)>, workers: usize, check: C, done: F)
+pub(crate) fn many_with<T, C, F>(items: Vec<(String, T)>, workers: usize, check: C, done: F)
 where
     T: Send + 'static,
     C: Fn(&T) -> (Check, Option<String>) + Send + Sync + 'static,
@@ -394,8 +428,16 @@ mod tests {
 
     #[test]
     fn busy_detects_owner() {
-        let l = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = l.local_addr().unwrap().port();
+        // Порт, свободный и для UDP: Windows (Hyper-V/WSL) резервирует диапазоны UDP поверх случайных портов TCP —
+        // такой порт после закрытия всё равно «занят» (и это правильный ответ port_busy, но не то, что проверяем).
+        let (l, port) = (0..50)
+            .find_map(|_| {
+                let l = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+                let port = l.local_addr().ok()?.port();
+                std::net::UdpSocket::bind(("127.0.0.1", port)).ok()?;
+                Some((l, port))
+            })
+            .expect("нет порта, свободного для TCP и UDP");
         let owner = port_busy("127.0.0.1", port).expect("порт занят");
         assert!(owner.to_ascii_lowercase().ends_with(".exe"), "{owner}");
         drop(l);
