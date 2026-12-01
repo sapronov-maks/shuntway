@@ -31,8 +31,9 @@ pub struct App {
     last_recover: Option<std::time::Instant>,
     /// Под какие пути программ последний раз ставилась защита — не пересобирать без нужды.
     fw_apps: Vec<String>,
-    /// Временная защита, которая стоит сейчас (`firewall::guard_for`), и под какие пути программ.
-    guard: (firewall::Guard, Vec<String>),
+    /// Временная защита, которая стоит сейчас (`firewall::guard_for`), под какие пути программ и с блоком
+    /// шифрованного DNS или без.
+    guard: (firewall::Guard, Vec<String>, bool),
     /// Маршруты сайтов в адаптер перехвата, которые стоят сейчас (`Settings::routes_only`).
     routes: std::collections::BTreeSet<(std::net::IpAddr, u8)>,
     /// Конфиг, который сейчас работает в Xray (после запуска или последнего применения на лету). Изменения
@@ -171,9 +172,24 @@ impl App {
                 _ => crate::dns::Route::Direct,
             }
         };
-        let sites = if s.mode.uses_rules() { s.sites.iter().map(|x| (x.domain.to_ascii_lowercase(), route(s.out_tag(&x.target)))).collect() } else { Vec::new() };
+        // Все домены сайта (основной и дополнительные) — к его основному: адреса копятся у сайта (`add_site_ips`).
+        let mut sites = Vec::new();
+        if s.mode.uses_rules() {
+            for x in &s.sites {
+                let r = route(s.out_tag(&x.target));
+                for a in x.all().filter_map(|t| parse_address(t)) {
+                    if let Address::Domain(d) = a {
+                        sites.push((d, x.domain.to_ascii_lowercase(), r.clone()));
+                    }
+                }
+            }
+        }
+        let mut direct: Vec<String> = s.proxies().map(|p| p.kind.host().trim().to_ascii_lowercase()).filter(|h| !h.is_empty() && h.parse::<std::net::IpAddr>().is_err()).collect();
+        direct.sort();
+        direct.dedup();
         let plan = crate::dns::Plan {
             sites,
+            direct,
             default: Some(if s.mode.uses_vpn() { route(s.vpn_tag()) } else { crate::dns::Route::Direct }),
             servers: winsys::dns_servers(),
             block_bypass: s.block_dns_bypass,
@@ -188,19 +204,24 @@ impl App {
     /// (≈80 мс), без проверки `run -test` и без записи настроек (адреса — только время работы).
     pub fn add_site_ips(&mut self, domain: &str, ips: Vec<std::net::IpAddr>) {
         let set = self.s.site_ips.entry(domain.to_ascii_lowercase()).or_default();
-        let before = set.len();
-        set.extend(ips.iter().map(|i| i.to_string()));
-        // Не разрастаться: у CDN адреса меняются — держим последние 256 на домен.
-        while set.len() > 256 {
-            let first = set.iter().next().cloned().unwrap();
-            set.remove(&first);
+        let new: Vec<String> = ips.iter().map(|i| i.to_string()).filter(|i| !set.contains(i)).collect();
+        if new.is_empty() {
+            return;
         }
-        if set.len() != before {
-            if let Err(e) = self.apply_now(false) {
+        set.extend(new.iter().cloned());
+        // Не разрастаться: у CDN адреса меняются — держим не больше 256 на сайт; убираем прежние, не только что
+        // пришедшие (иначе программа получила бы адрес без правила).
+        while set.len() > 256 {
+            let Some(old) = set.iter().find(|x| !new.contains(x)).cloned() else { break };
+            set.remove(&old);
+        }
+        // Только правила (план DNS и серверы Windows не менялись).
+        if self.s.enabled {
+            if let Err(e) = self.apply_config(false) {
                 self.log.push(tf!("site addresses not applied: {e}", "адреса сайта не применились: {e}"));
             }
-            self.sync_routes();
         }
+        self.sync_routes();
     }
 
     /// Конфиг без того, что меняется на лету (порты, выходы, правила): совпал у работающего и нового — хватает
@@ -372,17 +393,30 @@ impl App {
             return Ok(());
         }
         self.prepare_dns()?;
+        self.apply_config(precheck)
+    }
+
+    /// Применить конфиг (на лету, а если поменялось неизменяемое — перезапуск), не трогая DNS Shuntway.
+    fn apply_config(&mut self, precheck: bool) -> Result<(), String> {
         let Some(cur) = self.live.clone().filter(|_| self.core.running()) else {
             return self.restart(precheck);
         };
         // Новые порты: занятость проверяется до открытия (на лету занятый порт Xray просто не откроет).
         let open: Vec<String> = cur["inbounds"].as_array().into_iter().flatten().filter_map(|i| i["tag"].as_str().map(String::from)).collect();
-        self.busy.retain(|n, _| self.s.port(*n).is_some());
+        self.busy.retain(|n, _| self.s.port(*n).is_some() || self.s.launch_ports().any(|(_, x)| x == *n));
         for p in self.s.ports.clone() {
             if !open.contains(&xrayconf::port_tag(&p)) && !self.busy.contains_key(&p.port) {
                 if let Some(owner) = crate::check::port_busy(&p.listen, p.port) {
                     self.log.push(tf!("port {} not opened: in use — {owner}", "порт {} не открыт: занят — {owner}", p.port));
                     self.busy.insert(p.port, owner);
+                }
+            }
+        }
+        for (name, n) in self.s.launch_ports().map(|(p, n)| (p.name.clone(), n)).collect::<Vec<_>>() {
+            if !open.contains(&xrayconf::launch_tag(n)) && !self.busy.contains_key(&n) {
+                if let Some(owner) = crate::check::port_busy("127.0.0.1", n) {
+                    self.log.push(tf!("port {n} of \"{name}\" not opened: in use — {owner}", "порт {n} программы «{name}» не открыт: занят — {owner}"));
+                    self.busy.insert(n, owner);
                 }
             }
         }
@@ -449,6 +483,7 @@ impl App {
             self.busy.clear();
             self.failure = None;
             self.routes.clear();
+            self.dns = None;
             let _ = self.sync_guard();
             self.log.push(t!("turned off by user", "выключено пользователем"));
             self.save().map_err(|e| tf!("Off, but failed to save settings: {e}", "Выключено, но настройки не сохранились: {e}"))?;
@@ -698,7 +733,7 @@ impl App {
         if self.s.auto_group(id).is_some() {
             return Some(t!("Auto — best server", "Авто — лучший сервер").into());
         }
-        self.s.proxy(id).map(|p| if p.name.is_empty() { p.kind.endpoint() } else { p.name.clone() })
+        self.s.proxy(id).map(Proxy::label)
     }
 
     /// «Вставить список»: строки прокси и ссылки vless://. `unknown` — тип для строк без схемы.
@@ -876,10 +911,10 @@ impl App {
         // Тот же сервер (настройки целиком) в других группах и разделах — тот же результат. Один проход; сначала
         // дешёвое сравнение адреса, целиком — только у совпавших.
         let Some(kind) = self.s.proxy(id).map(|p| p.kind.clone()) else { return };
-        let ep = kind.endpoint();
         let err = self.check_errors.get(id).cloned();
         let mut copies = Vec::new();
-        for p in self.s.groups.iter_mut().flat_map(|g| g.proxies.iter_mut()).filter(|p| p.kind.endpoint() == ep && p.kind == kind) {
+        let mut v6_changed = false;
+        for p in self.s.groups.iter_mut().flat_map(|g| g.proxies.iter_mut()).filter(|p| p.kind == kind) {
             // Лёгкая проверка не знает адреса выхода и страны — оставляем от прошлой полной.
             let mut c = match (&p.check, c.light && c.ok) {
                 (Some(old), true) => Check { exit_ip: old.exit_ip.clone(), country: old.country.clone(), colo: old.colo.clone(), ..c.clone() },
@@ -888,14 +923,19 @@ impl App {
             if c.ipv6.is_none() {
                 c.ipv6 = p.check.as_ref().and_then(|o| o.ipv6);
             }
+            v6_changed |= p.check.as_ref().and_then(|o| o.ipv6) != c.ipv6;
             p.check = Some(c);
             copies.push(p.id.clone());
         }
+        let dns_exit = copies.iter().any(|x| self.s.dns_up.contains_key(x));
         for x in copies {
             match &err {
                 Some(e) => self.check_errors.insert(x, e.clone()),
                 None => self.check_errors.remove(&x),
             };
+        }
+        if v6_changed && dns_exit && self.dns.is_some() {
+            let _ = self.prepare_dns();
         }
     }
 
@@ -1140,6 +1180,9 @@ impl App {
         }
         if Some(port) != ignore && self.s.port(port).is_some() {
             return Err(tf!("port {port} already exists", "порт {port} уже есть"));
+        }
+        if let Some((p, _)) = self.s.launch_ports().find(|(_, n)| *n == port) {
+            return Err(tf!("port {port} is used by the shortcut of \"{}\"", "порт {port} занят ярлыком программы «{}»", p.name));
         }
         Ok(())
     }
@@ -1387,11 +1430,20 @@ impl App {
         if std::env::var_os("SHUNTWAY_TEST_NO_GUARD").is_some() && std::env::args().any(|a| a == "--offscreen") {
             want = firewall::Guard::Off;
         }
-        let apps = if want == firewall::Guard::Off { Vec::new() } else { self.exe().map(|x| self.firewall_apps(&x)).unwrap_or_default() };
-        if (want, &apps) == (self.guard.0, &self.guard.1) {
+        let apps = if want == firewall::Guard::Off {
+            Vec::new()
+        } else {
+            // Xray ещё не скачан — разрешён хотя бы сам Shuntway (скачать Xray).
+            match self.exe() {
+                Some(x) => self.firewall_apps(&x),
+                None => std::env::current_exe().map(|p| vec![p.to_string_lossy().to_string()]).unwrap_or_default(),
+            }
+        };
+        let doh = self.s.block_dns_bypass;
+        if (want, &apps, doh) == (self.guard.0, &self.guard.1, self.guard.2) {
             return Ok(());
         }
-        match firewall::set_temp(want, &apps) {
+        match firewall::set_temp(want, &apps, doh) {
             Ok(()) => {
                 if want != self.guard.0 {
                     self.log.push(match want {
@@ -1400,7 +1452,7 @@ impl App {
                         firewall::Guard::Full => t!("temporary protection: internet via Xray only", "временная защита: интернет только через Xray"),
                     });
                 }
-                self.guard = (want, apps);
+                self.guard = (want, apps, doh);
                 Ok(())
             }
             Err(e) => {
@@ -1642,6 +1694,22 @@ fn latin(name: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn site_ips_keep_newest_when_full() {
+        let mut a = test_app();
+        let ip = |i: u32| std::net::IpAddr::from(std::net::Ipv4Addr::from(0x0a00_0000 + i));
+        a.add_site_ips("Example.org", (0..256).map(ip).collect());
+        assert_eq!(a.s.site_ips["example.org"].len(), 256);
+        // Полный список: новый адрес остаётся (вытесняется прежний), а не теряется.
+        a.add_site_ips("example.org", vec![ip(1000)]);
+        let set = &a.s.site_ips["example.org"];
+        assert_eq!(set.len(), 256);
+        assert!(set.contains(&ip(1000).to_string()));
+        // Уже известные адреса — ничего не меняется.
+        let before = set.clone();
+        a.add_site_ips("example.org", vec![ip(1000), ip(5)]);
+        assert_eq!(a.s.site_ips["example.org"], before);
+    }
     fn test_app() -> App {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

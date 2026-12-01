@@ -164,52 +164,90 @@ pub struct DnsServer {
     pub doh: bool,
 }
 
-/// DNS-серверы, которыми Windows пользуется без Shuntway: у адаптеров с маршрутом по умолчанию — заданные вручную
-/// (NameServer) или от роутера (DhcpNameServer), по порядку, без повторов. Свой адаптер перехвата (198.18.0.0/15)
-/// не в счёт. Только чтение реестра.
+/// DNS-серверы, которыми Windows пользуется без Shuntway: у работающих (подключённых) адаптеров со шлюзом, в порядке
+/// приоритета адаптеров, без повторов. Отключённые адаптеры (их старые записи в реестре) не в счёт — иначе каждый
+/// прямой запрос сначала ждал бы мёртвый сервер. Свой адаптер перехвата (198.18.0.0/15) и служебные IPv6 Windows
+/// (`fe80::`, `fec0:0:0:ffff::`) не в счёт. Только чтение.
 pub fn dns_servers() -> Vec<DnsServer> {
-    let base = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
-    let mut out: Vec<DnsServer> = Vec::new();
-    for guid in reg_subkeys(base) {
-        let key = format!(r"{base}\{guid}");
-        let gw = reg_any(&key, "DefaultGateway").or_else(|| reg_any(&key, "DhcpDefaultGateway")).unwrap_or_default();
-        if gw.split([' ', ',', '\0']).all(|x| x.trim().is_empty() || x.trim() == "0.0.0.0") {
-            continue;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let mut ok = false;
+    for _ in 0..3 {
+        buf = vec![0u64; (size as usize).div_ceil(8)];
+        let r = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            )
+        };
+        if r == 0 {
+            ok = true;
+            break;
         }
-        let list = reg_any(&key, "NameServer").filter(|v| !v.trim().is_empty()).or_else(|| reg_any(&key, "DhcpNameServer")).unwrap_or_default();
-        for ip in list.split([' ', ',', '\0']).filter_map(|x| x.trim().parse::<std::net::IpAddr>().ok()) {
-            let ours = matches!(ip, std::net::IpAddr::V4(v) if v.octets()[0] == 198 && (v.octets()[1] & 0xfe) == 18);
-            if ours || out.iter().any(|d| d.ip == ip) {
+        if r != 111 {
+            // Не ERROR_BUFFER_OVERFLOW — читать нечего.
+            break;
+        }
+    }
+    if !ok {
+        return Vec::new();
+    }
+    let mut adapters: Vec<(u32, String, Vec<std::net::IpAddr>)> = Vec::new();
+    unsafe {
+        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while let Some(ad) = a.as_ref() {
+            a = ad.Next;
+            if ad.OperStatus != IfOperStatusUp || ad.FirstGatewayAddress.is_null() {
                 continue;
             }
-            let doh_key = format!(r"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{guid}\DohInterfaceSettings\Doh\{ip}");
-            let doh = reg_any(&doh_key, "DohFlags").is_some();
+            let guid = ad.AdapterName.to_string().unwrap_or_default();
+            let mut ips = Vec::new();
+            let mut d = ad.FirstDnsServerAddress;
+            while let Some(dns) = d.as_ref() {
+                d = dns.Next;
+                let sa = dns.Address.lpSockaddr;
+                if sa.is_null() {
+                    continue;
+                }
+                let ip: std::net::IpAddr = match (*sa).sa_family {
+                    f if f == AF_INET => std::net::Ipv4Addr::from((*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr.to_ne_bytes()).into(),
+                    f if f == AF_INET6 => std::net::Ipv6Addr::from((*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte).into(),
+                    _ => continue,
+                };
+                ips.push(ip);
+            }
+            adapters.push((ad.Ipv4Metric, guid, ips));
+        }
+    }
+    adapters.sort_by_key(|(metric, ..)| *metric);
+    let mut out: Vec<DnsServer> = Vec::new();
+    for (_, guid, ips) in adapters {
+        for ip in ips {
+            let skip = match ip {
+                std::net::IpAddr::V4(v) => v.octets()[0] == 198 && (v.octets()[1] & 0xfe) == 18,
+                std::net::IpAddr::V6(v) => (v.segments()[0] & 0xffc0) == 0xfe80 || v.segments()[0] == 0xfec0,
+            };
+            if skip || out.iter().any(|d| d.ip == ip) {
+                continue;
+            }
+            // «Шифрование DNS» Windows для этого сервера: DohFlags ≠ 0 (нет ключа или 0 — выключено).
+            let family = if ip.is_ipv6() { "Doh6" } else { "Doh" };
+            let doh_key = format!(r"SYSTEM\CurrentControlSet\Services\Dnscache\InterfaceSpecificParameters\{guid}\DohInterfaceSettings\{family}\{ip}");
+            let doh = reg_any(&doh_key, "DohFlags").and_then(|v| v.parse::<u64>().ok()).is_some_and(|v| v != 0);
             out.push(DnsServer { ip, doh });
         }
     }
     out
 }
 
-/// Подразделы ключа HKLM.
-fn reg_subkeys(key: &str) -> Vec<String> {
-    use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ};
-    let k = wide(key);
-    let mut h = HKEY::default();
-    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(k.as_ptr()), 0, KEY_READ, &mut h) }.is_err() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for i in 0.. {
-        let mut buf = [0u16; 256];
-        let mut len = buf.len() as u32;
-        if unsafe { RegEnumKeyExW(h, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None) }.is_err() {
-            break;
-        }
-        out.push(String::from_utf16_lossy(&buf[..len as usize]));
-    }
-    let _ = unsafe { RegCloseKey(h) };
-    out
-}
 
 /// Значение HKLM\key любого текстового вида (REG_SZ, REG_MULTI_SZ — строки через \0) или DWORD (как число).
 fn reg_any(key: &str, name: &str) -> Option<String> {
@@ -225,6 +263,9 @@ fn reg_any(key: &str, name: &str) -> Option<String> {
     }
     if ty == REG_DWORD {
         return Some(u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]).to_string());
+    }
+    if ty == windows::Win32::System::Registry::REG_QWORD {
+        return Some(u64::from_le_bytes([buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]]).to_string());
     }
     let words: Vec<u16> = buf[..size as usize].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
     Some(String::from_utf16_lossy(&words).trim_end_matches('\0').to_string())
@@ -413,5 +454,19 @@ mod ipv6_tests {
     fn ipv6_internet_runs() {
         println!("ipv6_internet = {}", super::ipv6_internet());
         println!("dns_servers = {:?}", super::dns_servers());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Живые адаптеры этого компьютера: печатает, что нашлось; служебных IPv6 и адреса перехвата нет.
+    #[test]
+    fn dns_servers_of_up_adapters() {
+        let v = super::dns_servers();
+        println!("{v:?}");
+        assert!(v.iter().all(|d| match d.ip {
+            std::net::IpAddr::V4(x) => !(x.octets()[0] == 198 && (x.octets()[1] & 0xfe) == 18),
+            std::net::IpAddr::V6(x) => (x.segments()[0] & 0xffc0) != 0xfe80,
+        }));
     }
 }

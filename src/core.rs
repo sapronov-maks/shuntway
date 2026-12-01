@@ -442,28 +442,45 @@ where
     let mut child = None;
     let mut _job = None;
     let mut jobs: Vec<(String, Result<u16, String>)> = Vec::new();
-    let mut alone: Vec<(String, ProxyKind)> = Vec::new();
     if !tunneled.is_empty() {
-        match start_check_xray(exe, &tunneled) {
-            Ok((c, ports, job)) => {
-                child = Some(c);
-                _job = job;
-                jobs = tunneled.iter().zip(ports).map(|((id, _), p)| (id.clone(), Ok(p))).collect();
+        let mut good = tunneled;
+        if start_check_xray(exe, &good).map(|(c, ports, job)| {
+            child = Some(c);
+            _job = job;
+            jobs = good.iter().zip(ports).map(|((id, _), p)| (id.clone(), Ok(p))).collect();
+        })
+        .is_err()
+        {
+            // Общий временный Xray не поднялся — у какого-то сервера настройки, которых Xray не принял. Найти их
+            // проверкой настроек (`run -test`, по одному: один короткий процесс за раз, а не по Xray на сервер
+            // одновременно), остальные — снова одним Xray.
+            let mut bad = Vec::new();
+            good.retain(|(id, k)| match test_one(exe, k) {
+                Ok(()) => true,
+                Err(e) => {
+                    bad.push((id.clone(), Err(e)));
+                    false
+                }
+            });
+            jobs = bad;
+            if !good.is_empty() {
+                match start_check_xray(exe, &good) {
+                    Ok((c, ports, job)) => {
+                        child = Some(c);
+                        _job = job;
+                        jobs.extend(good.iter().zip(ports).map(|((id, _), p)| (id.clone(), Ok(p))));
+                    }
+                    Err(e) => jobs.extend(good.iter().map(|(id, _)| (id.clone(), Err(e.clone())))),
+                }
             }
-            Err(_) => alone = tunneled.clone(),
         }
     }
     enum How {
         Direct(Box<ProxyKind>),
         Port(Result<u16, String>),
-        // Общий временный Xray не поднялся (у какого-то сервера настройки, которых Xray не принял) — этот сервер
-        // проверяется своим временным Xray: битый покажет свою ошибку, остальные — свой результат.
-        Alone(Box<ProxyKind>),
     }
     let mut all: Vec<(String, How)> = plain.into_iter().map(|(id, k)| (id, How::Direct(Box::new(k)))).collect();
     all.extend(jobs.into_iter().map(|(id, p)| (id, How::Port(p))));
-    all.extend(alone.into_iter().map(|(id, k)| (id, How::Alone(Box::new(k)))));
-    let exe_one = exe.map(Path::to_path_buf);
     // IPv6 у сервера (`ipv6`) — параллельно с основной проверкой, через тот же путь.
     let with_v6 = move |url: Option<String>, main: &dyn Fn() -> (Check, Option<String>)| {
         let probe = url.filter(|_| ipv6).map(|u| std::thread::spawn(move || check::ipv6_via(&u)));
@@ -480,10 +497,6 @@ where
             How::Direct(k) => with_v6(k.url(), &|| check::proxy(k)),
             How::Port(Ok(p)) => with_v6(Some(format!("http://127.0.0.1:{p}")), &|| check::via_port(*p)),
             How::Port(Err(e)) => (Check { ok: false, at: clock()[..5].to_string(), ..Default::default() }, Some(e.clone())),
-            How::Alone(k) => match &exe_one {
-                Some(x) => check_via_temp_xray(x, k),
-                None => (Check { ok: false, at: clock()[..5].to_string(), ..Default::default() }, Some(t!("Xray is not installed yet", "Xray ещё не установлен").into())),
-            },
         },
         done,
     );
@@ -491,6 +504,23 @@ where
         let _ = c.kill();
         let _ = c.wait();
     }
+}
+
+/// Принимает ли Xray настройки одного сервера (`run -test`, без запуска): ошибка — его текст.
+fn test_one(exe: Option<&Path>, k: &crate::model::ProxyKind) -> Result<(), String> {
+    let exe = exe.ok_or(t!("Xray is not installed yet", "Xray ещё не установлен"))?;
+    let conf = serde_json::json!({
+        "log": { "loglevel": "none" },
+        "inbounds": [{ "tag": "in-0", "listen": "127.0.0.1", "port": 1, "protocol": "http" }],
+        "outbounds": [xrayconf::proxy_outbound("out-0", k)],
+        "routing": { "rules": [{ "inboundTag": ["in-0"], "outboundTag": "out-0" }] }
+    });
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    let cfg = paths::run_dir().join(format!("check-one-{}-{n}.json", std::process::id()));
+    write_json(&cfg, &conf)?;
+    let r = test_config(exe, &cfg);
+    let _ = std::fs::remove_file(&cfg);
+    r
 }
 
 /// Временный Xray для проверки группы: вход i (HTTP на 127.0.0.1) → выход i. Готов — когда открыт последний вход.

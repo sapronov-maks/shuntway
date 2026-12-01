@@ -352,7 +352,7 @@ fn targets(a: &App, ports: bool, direct: bool, search: &str) -> Vec<TargetRow> {
         rows.extend(
             g.proxies
                 .iter()
-                .map(|p| (p, a.proxy_label(&p.id).unwrap_or_default(), proxy_hint(p)))
+                .map(|p| (p, p.label(), proxy_hint(p)))
                 .filter(|(_, l, h)| hit(l, h))
                 .map(|(p, l, h)| row(3, lvl, format!("proxy:{}", p.id), l, h)),
         );
@@ -872,7 +872,7 @@ fn server_proxy_row(
     vpn_live: bool,
     checking: &HashSet<String>,
 ) -> ProxyRow {
-    let base_addr = a.proxy_label(&p.id).unwrap_or_default();
+    let base_addr = p.label();
     let addr = if p.gone {
         format!("{base_addr}{}", t!(" — gone from subscription", " — нет в подписке"))
     } else {
@@ -1478,7 +1478,12 @@ fn check_one(id: String) {
     std::thread::spawn(move || {
         // VLESS и HTTPS-прокси напрямую не проверить — только через порт.
         let vless = matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Xray(_) | ProxyKind::Http(ProxyServer { tls: true, .. }));
-        let (c, e) = check::proxy(&kind);
+        // Проверка по кнопке — заодно IPv6 у сервера, параллельно (как у проверки группы).
+        let probe = kind.url().filter(|_| !vless).map(|u| std::thread::spawn(move || check::ipv6_via(&u)));
+        let (mut c, e) = check::proxy(&kind);
+        if let Some(h) = probe {
+            c.ipv6 = h.join().ok();
+        }
         let direct_ok = c.ok;
         if !vless {
             app().set_check(&id, c, e.clone());
@@ -1500,7 +1505,11 @@ fn check_one(id: String) {
             },
             (Some(_), true) if all_vpn => {}
             (Some(port), true) if direct_ok || vless => {
-                let (pc, pe) = check::via_port(port);
+                let probe = vless.then(|| std::thread::spawn(move || check::ipv6_via(&format!("http://127.0.0.1:{port}"))));
+                let (mut pc, pe) = check::via_port(port);
+                if let Some(h) = probe {
+                    pc.ipv6 = h.join().ok();
+                }
                 if vless {
                     let ok = pc.ok;
                     app().set_check(&id, pc, pe.clone());
@@ -1902,7 +1911,9 @@ fn open_program_dialog(w: &AppWindow, edit: Option<usize>) {
     let mut key = String::new();
     if let Some(p) = edit.and_then(|i| a.s.programs.get(i)) {
         picker.name = p.name.clone();
-        if p.root.is_empty() {
+        if let Some(l) = &p.launch {
+            picker_from_exe(&mut picker, &l.exe, &p.root);
+        } else if p.root.is_empty() {
             picker.path_segments = p.files.first().map(|f| f.split(['\\', '/']).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
         } else {
             let base = format!("{}\\…", p.root.trim_end_matches('\\'));

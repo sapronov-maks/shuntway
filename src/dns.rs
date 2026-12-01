@@ -29,8 +29,12 @@ pub enum Route {
 /// Что сейчас действует: собирается в `App` при каждом применении настроек.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
-    /// Сайты из списка: (домен, куда). Подходит сам домен и его поддомены.
-    pub sites: Vec<(String, Route)>,
+    /// Сайты из списка: (домен — основной или дополнительный, сайт — его основной домен, куда). Подходит сам домен и
+    /// его поддомены.
+    pub sites: Vec<(String, String, Route)>,
+    /// Домены серверов прокси — всегда как Windows: имя сервера VPN через сам этот VPN — замкнутый круг (при полной
+    /// защите Windows спрашивает только Shuntway).
+    pub direct: Vec<String>,
     /// Всё остальное.
     pub default: Option<Route>,
     /// DNS-серверы Windows (для `Route::Direct`).
@@ -40,20 +44,26 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// Маршрут имени: самый длинный подходящий домен из списка, иначе по умолчанию. Возвращает и домен сайта.
+    /// Маршрут имени: домены серверов прокси — как Windows; иначе самый длинный подходящий домен из списка сайтов,
+    /// иначе по умолчанию. Возвращает и сайт (основной домен).
     fn route(&self, name: &str) -> (Option<&str>, Route) {
         let name = name.trim_end_matches('.').to_ascii_lowercase();
-        let hit = self
-            .sites
-            .iter()
-            .filter(|(d, _)| name == *d || name.ends_with(&format!(".{d}")))
-            .max_by_key(|(d, _)| d.len());
+        let under = |d: &str| name == d || (name.len() > d.len() && name.ends_with(d) && name.as_bytes()[name.len() - d.len() - 1] == b'.');
+        if self.direct.iter().any(|d| under(d)) {
+            return (None, Route::Direct);
+        }
+        let hit = self.sites.iter().filter(|(d, ..)| under(d)).max_by_key(|(d, ..)| d.len());
         match hit {
-            Some((d, r)) => (Some(d.as_str()), r.clone()),
+            Some((_, site, r)) => (Some(site.as_str()), r.clone()),
             None => (None, self.default.clone().unwrap_or(Route::Direct)),
         }
     }
 }
+
+/// Сколько запросов UDP отвечается сейчас (по потоку на запрос — медленный ответ через выход не держит остальные) и
+/// предел: при наплыве лишние отбрасываются (программа повторит), потоки не копятся.
+static BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_BUSY: usize = 64;
 
 /// Вызывается до ответа программе: адреса сайта из списка (домен, адреса). Возвращается, когда правило применено.
 pub type OnSite = Arc<dyn Fn(&str, Vec<IpAddr>) + Send + Sync>;
@@ -95,12 +105,17 @@ pub fn start(plan: Arc<RwLock<Plan>>, on_site: OnSite) -> Result<Server, String>
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                if BUSY.load(Ordering::Relaxed) >= MAX_BUSY {
+                    continue;
+                }
                 let q = buf[..n].to_vec();
                 let (plan, on_site, udp) = (plan.clone(), on_site.clone(), udp.clone());
+                BUSY.fetch_add(1, Ordering::Relaxed);
                 std::thread::spawn(move || {
                     if let Some(a) = answer(&plan, &on_site, &q) {
                         let _ = udp.send_to(&a, from);
                     }
+                    BUSY.fetch_sub(1, Ordering::Relaxed);
                 });
             }
         });
@@ -156,6 +171,10 @@ fn answer(plan: &RwLock<Plan>, on_site: &OnSite, q: &[u8]) -> Option<Vec<u8>> {
         Route::Direct => ask_direct(&plan.servers, q),
         Route::Exit { port, .. } => ask_doh(q, Some(*port)),
     }?;
+    // Короче заголовка — не ответ DNS (и номер запроса в него не вписать).
+    if a.len() < 12 {
+        return None;
+    }
     // Ответ DoH приходит с другим номером запроса — вернуть программе её номер.
     a[0] = q[0];
     a[1] = q[1];
@@ -211,16 +230,34 @@ fn ask_doh(q: &[u8], port: Option<u16>) -> Option<Vec<u8>> {
     ["1.1.1.1", "8.8.8.8"].iter().find_map(|ip| ask_doh_at(q, ip.parse().ok()?, port))
 }
 
-/// DoH (RFC 8484, GET) к серверу по IP; `port` — через SOCKS5-вход Xray на 127.0.0.1.
-fn ask_doh_at(q: &[u8], ip: IpAddr, port: Option<u16>) -> Option<Vec<u8>> {
-    use base64::Engine;
-    let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).user_agent("Shuntway");
+/// Клиенты DoH по входу (`port`; None — напрямую): соединение с сервером DoH держится открытым и переиспользуется —
+/// без нового TLS (и нового соединения через выход) на каждый запрос.
+static AGENTS: std::sync::Mutex<Vec<(Option<u16>, ureq::Agent)>> = std::sync::Mutex::new(Vec::new());
+
+fn agent(port: Option<u16>) -> Option<ureq::Agent> {
+    let mut list = AGENTS.lock().ok()?;
+    if let Some((_, a)) = list.iter().find(|(p, _)| *p == port) {
+        return Some(a.clone());
+    }
+    let mut b = ureq::AgentBuilder::new().timeout(Duration::from_secs(4)).user_agent("Shuntway").max_idle_connections_per_host(2);
     if let Some(p) = port {
         b = b.proxy(ureq::Proxy::new(format!("socks5://127.0.0.1:{p}")).ok()?);
     }
+    let a = b.build();
+    // Входы к выходам меняются с настройками — старые не копить.
+    if list.len() >= 16 {
+        list.remove(0);
+    }
+    list.push((port, a.clone()));
+    Some(a)
+}
+
+/// DoH (RFC 8484, GET) к серверу по IP; `port` — через SOCKS5-вход Xray на 127.0.0.1.
+fn ask_doh_at(q: &[u8], ip: IpAddr, port: Option<u16>) -> Option<Vec<u8>> {
+    use base64::Engine;
     let host = if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() };
     let url = format!("https://{host}/dns-query?dns={}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(q));
-    let r = b.build().get(&url).set("accept", "application/dns-message").call().ok()?;
+    let r = agent(port)?.get(&url).set("accept", "application/dns-message").call().ok()?;
     let mut a = Vec::new();
     r.into_reader().take(65535).read_to_end(&mut a).ok()?;
     (a.len() >= 12).then_some(a)
@@ -329,17 +366,31 @@ mod tests {
     #[test]
     fn route_by_suffix() {
         let exit = Route::Exit { id: "nl".into(), port: 1, ipv6: false };
-        let plan = Plan { sites: vec![("youtube.com".into(), exit.clone()), ("gosuslugi.ru".into(), Route::Direct)], default: None, ..Default::default() };
-        assert_eq!(plan.route("www.youtube.com."), (Some("youtube.com"), exit));
+        let plan = Plan {
+            sites: vec![
+                ("youtube.com".into(), "youtube.com".into(), exit.clone()),
+                ("ytimg.com".into(), "youtube.com".into(), exit.clone()),
+                ("gosuslugi.ru".into(), "gosuslugi.ru".into(), Route::Direct),
+            ],
+            direct: vec!["vpn.example.org".into()],
+            default: Some(exit.clone()),
+            ..Default::default()
+        };
+        assert_eq!(plan.route("www.youtube.com."), (Some("youtube.com"), exit.clone()));
         assert_eq!(plan.route("youtube.com").0, Some("youtube.com"));
-        assert_eq!(plan.route("notyoutube.com"), (None, Route::Direct), "не поддомен — не подходит");
+        // Дополнительный домен сайта — адреса к основному.
+        assert_eq!(plan.route("i.ytimg.com"), (Some("youtube.com"), exit.clone()));
+        assert_eq!(plan.route("notyoutube.com"), (None, exit.clone()), "не поддомен — не подходит");
         assert_eq!(plan.route("lk.gosuslugi.ru"), (Some("gosuslugi.ru"), Route::Direct));
+        // Сервер прокси — как Windows, даже когда всё остальное через выход.
+        assert_eq!(plan.route("vpn.example.org"), (None, Route::Direct));
+        assert_eq!(plan.route("a.vpn.example.org"), (None, Route::Direct));
     }
 
     #[test]
     fn ipv6_blocked_for_exit_without_ipv6() {
         let plan = RwLock::new(Plan {
-            sites: vec![("example.org".into(), Route::Exit { id: "nl".into(), port: 1, ipv6: false })],
+            sites: vec![("example.org".into(), "example.org".into(), Route::Exit { id: "nl".into(), port: 1, ipv6: false })],
             ..Default::default()
         });
         let called = Arc::new(AtomicBool::new(false));

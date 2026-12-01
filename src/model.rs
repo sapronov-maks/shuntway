@@ -241,6 +241,13 @@ pub struct Proxy {
     pub gone: bool,
 }
 
+impl Proxy {
+    /// Подпись в окне: своё название или адрес сервера.
+    pub fn label(&self) -> String {
+        if self.name.is_empty() { self.kind.endpoint() } else { self.name.clone() }
+    }
+}
+
 // VLESS крупнее HTTP/SOCKS (сотня байт на прокси) — на 500 прокси это ничто, упаковка в Box не нужна.
 #[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -282,6 +289,15 @@ impl ProxyKind {
                 "wireguard" => "WireGuard",
                 _ => "Xray",
             },
+        }
+    }
+
+    /// Хост сервера (домен или IP), без порта.
+    pub fn host(&self) -> String {
+        match self {
+            ProxyKind::Http(s) | ProxyKind::Socks(s) => s.address.clone(),
+            ProxyKind::Vless(v) => v.address.clone(),
+            ProxyKind::Xray(x) => x.endpoint_parts().0,
         }
     }
 
@@ -659,7 +675,7 @@ impl Settings {
             .iter()
             .filter(move |_| ports)
             .map(|p| &p.target)
-            .chain(self.programs.iter().filter(move |_| rules).map(|p| &p.target))
+            .chain(self.programs.iter().filter(move |p| if p.launch.is_some() { on } else { rules }).map(|p| &p.target))
             .chain(self.sites.iter().filter(move |_| rules).map(|p| &p.target))
     }
 
@@ -754,7 +770,7 @@ impl Settings {
                 }
             }
         };
-        for x in &self.sites {
+        for x in self.sites.iter().filter(|x| self.out_tag(&x.target) != DIRECT) {
             for a in x.all().filter_map(|t| parse_address(t)) {
                 if let Address::Ip(i) = a {
                     add(&i);

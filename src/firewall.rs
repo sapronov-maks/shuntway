@@ -81,10 +81,10 @@ pub fn guard_for(s: &crate::model::Settings, xray_running: bool) -> Guard {
     }
 }
 
-/// Блок DNS мимо Shuntway: к себе, Xray и Shuntway, и всё из адаптера перехвата — можно; DNS (53), DNS по TLS (853)
-/// и шифрованный DNS известных серверов (443) по другим путям (так ходит DNS-клиент Windows через настоящий
-/// адаптер) — нет. Остальное эти правила не трогают.
-pub fn plan_dns(apps: &[String]) -> Vec<Rule> {
+/// Блок DNS мимо Shuntway: к себе, Xray и Shuntway, и всё из адаптера перехвата — можно; DNS (53) по другим путям
+/// (так ходит DNS-клиент Windows через настоящий адаптер) — нет. `block_doh` («Не давать программам обходить DNS
+/// Shuntway») — ещё и DNS по TLS (853) и шифрованный DNS известных серверов (443). Остальное правила не трогают.
+pub fn plan_dns(apps: &[String], block_doh: bool) -> Vec<Rule> {
     let mut v = Vec::new();
     for v6 in [false, true] {
         v.push(Rule { v6, permit: true, weight: 15, cond: Cond::Loopback });
@@ -93,9 +93,11 @@ pub fn plan_dns(apps: &[String]) -> Vec<Rule> {
         }
         let (ip, n) = net(if v6 { TUN_V6 } else { TUN_V4 }).unwrap();
         v.push(Rule { v6, permit: true, weight: 13, cond: Cond::Local(ip, n) });
-        for port in [53, 853] {
-            v.push(Rule { v6, permit: false, weight: 12, cond: Cond::Port(port) });
+        v.push(Rule { v6, permit: false, weight: 12, cond: Cond::Port(53) });
+        if !block_doh {
+            continue;
         }
+        v.push(Rule { v6, permit: false, weight: 12, cond: Cond::Port(853) });
         for ip in crate::xrayconf::DOH_SERVERS.iter().filter_map(|a| a.parse::<IpAddr>().ok()).filter(|ip| ip.is_ipv6() == v6) {
             v.push(Rule { v6, permit: false, weight: 12, cond: Cond::RemotePort(ip, if v6 { 128 } else { 32 }, 443) });
         }
@@ -531,13 +533,14 @@ pub fn is_on() -> Result<bool, String> {
 }
 
 /// Временная защита: поставить нужную (или снять — `Guard::Off`). Живёт до конца процесса или до следующего вызова.
-pub fn set_temp(guard: Guard, apps: &[String]) -> Result<(), String> {
+/// `block_doh` — для блока DNS (`plan_dns`).
+pub fn set_temp(guard: Guard, apps: &[String], block_doh: bool) -> Result<(), String> {
     if cfg!(test) {
         return Err(t!("WFP is not modified in tests", "в тестах WFP не трогаем").into());
     }
     match guard {
         Guard::Off => wfp::set_temp(&[]),
-        Guard::Dns => wfp::set_temp(&plan_dns(apps)),
+        Guard::Dns => wfp::set_temp(&plan_dns(apps, block_doh)),
         Guard::Full => wfp::set_temp(&plan(apps)),
     }
 }
@@ -611,7 +614,10 @@ mod tests {
 
     #[test]
     fn plan_dns_shape() {
-        let p = plan_dns(&[r"C:\x\xray.exe".into()]);
+        let p = plan_dns(&[r"C:\x\xray.exe".into()], true);
+        // Выключено «Не давать обходить» — только обычный DNS (53).
+        let off = plan_dns(&[], false);
+        assert!(off.iter().filter(|r| !r.permit).all(|r| r.cond == Cond::Port(53)));
         // Общего запрета нет: блок DNS не трогает остальной трафик.
         assert!(!p.iter().any(|r| r.cond == Cond::All));
         for v6 in [false, true] {

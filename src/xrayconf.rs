@@ -540,6 +540,9 @@ pub mod tests {
         let v4: Vec<String> = s.site_nets(false).iter().map(|(ip, n)| format!("{ip}/{n}")).collect();
         assert_eq!(v4, ["140.82.112.0/20", "140.82.121.4/32"]);
         assert!(s.site_nets(true).contains(&("2001:db8::1".parse().unwrap(), 128)));
+        // Сайт «напрямую» — без маршрута в перехват (Xray отправил бы его напрямую же).
+        s.sites[1].extra = vec!["198.51.100.0/24".into()];
+        assert!(!s.site_nets(false).iter().any(|(ip, _)| ip.to_string().starts_with("198.51.100")));
         // Постоянная защита пускает в сеть только перехват — тогда перехват всего, как раньше.
         s.firewall = true;
         assert!(!s.routes_only());
