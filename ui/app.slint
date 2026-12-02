@@ -68,6 +68,7 @@ export struct PortRow {
     proxy: string,
     group: string,
     exit-ip: string,
+    country: string,
     state: int,
     hint: string,
 }
@@ -246,6 +247,8 @@ component AppButton inherits Rectangle {
 
 component CopyIconBtn inherits Rectangle {
     in property <string> tip;
+    // Значок (путь SVG 24×24); по умолчанию — «копировать».
+    in property <string> icon: "M9 9h11v11H9z M5 15V5a2 2 0 0 1 2-2h8";
     callback clicked;
     callback hovered(string);
     callback unhovered(string);
@@ -268,7 +271,7 @@ component CopyIconBtn inherits Rectangle {
     }
 
     SvgIcon {
-        d: "M9 9h11v11H9z M5 15V5a2 2 0 0 1 2-2h8";
+        d: root.icon;
         ink: ta.has-hover ? P.text : P.muted;
         stroke-w: 2;
     }
@@ -398,6 +401,82 @@ component TableBox inherits Rectangle {
     border-radius: 8px;
     background: P.bg;
     clip: true;
+}
+
+// Ячейка таблицы (решение пользователя 02.12): текст обрезается многоточием, полная строка — подсказкой у курсора
+// (её показывает строка, `overflows`); текст выделяется мышью без «палки» — протягивание ведёт строка, ячейка
+// только рисует выделение по символам (`selecting`, `chars` — символы текста от Shuntway, границы — от левого края).
+component Cell inherits Rectangle {
+    in property <string> text;
+    in property <brush> text-color: P.text;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 400;
+    in property <bool> selecting;
+    in property <[string]> chars;
+    in property <length> sel-from;
+    in property <length> sel-to;
+    out property <bool> overflows: txt.preferred-width > self.width + 0.5px;
+    callback char-selected(int, bool);
+    clip: true;
+    txt := Text {
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: root.text-color;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        vertical-alignment: center;
+        overflow: elide;
+        visible: !root.selecting;
+    }
+    if root.selecting: HorizontalLayout {
+        spacing: 0px;
+        alignment: start;
+        for ch[i] in root.chars: Rectangle {
+            property <bool> on: self.x + self.width / 2 >= min(root.sel-from, root.sel-to) && self.x + self.width / 2 <= max(root.sel-from, root.sel-to);
+            width: ct.preferred-width;
+            background: self.on ? #2f5f9e : transparent;
+            init => { root.char-selected(i, self.on); }
+            changed on => { root.char-selected(i, self.on); }
+            ct := Text {
+                text: ch;
+                color: root.text-color;
+                font-size: root.font-size;
+                font-weight: root.font-weight;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// Ручка ширины колонки в шапке таблицы: тянуть мышью; отпустил — ширина запоминается (`done`).
+component ColGrip inherits Rectangle {
+    in-out property <length> col-width;
+    // Показанная ширина (может быть больше заданной — колонка забирает лишнее место): тянется от неё.
+    in property <length> shown: self.col-width;
+    in property <length> least: 60px;
+    callback done(length);
+    width: 9px;
+    property <length> start;
+    ta := TouchArea {
+        mouse-cursor: col-resize;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) { root.start = root.shown; }
+            if (e.kind == PointerEventKind.up) { root.done(root.col-width); }
+        }
+        moved => {
+            if (self.pressed) {
+                root.col-width = max(root.least, root.start + (self.mouse-x - self.pressed-x));
+            }
+        }
+    }
+    Rectangle {
+        x: (parent.width - 1px) / 2;
+        width: 1px;
+        height: 60%;
+        y: parent.height * 20%;
+        background: ta.has-hover || ta.pressed ? P.accent : P.border;
+    }
 }
 
 // Поле ввода с серой подсказкой (у стандартного LineEdit в тёмной теме подсказка почти как текст).
@@ -589,10 +668,12 @@ component TargetPicker inherits VerticalLayout {
 export component AppWindow inherits Window {
     title: "Shuntway";
     icon: @image-url("../res/icon-32.png");
-    preferred-width: 1160px;
-    preferred-height: 760px;
-    min-width: 900px;
-    min-height: 600px;
+    // Экран 1024×768 (с панелью задач ~730 по высоте) — окно по умолчанию в него помещается, а содержимое сжимается
+    // до минимума без обрезки (узкие колонки, второстепенные скрываются).
+    preferred-width: 1000px;
+    preferred-height: 680px;
+    min-width: 960px;
+    min-height: 560px;
     background: P.bg;
     default-font-family: "Segoe UI";
     default-font-size: 14px;
@@ -609,6 +690,7 @@ export component AppWindow inherits Window {
     in property <int> mode;                    // 0 Только порты, 1 Всё кроме искл., 2 Порты и программы, 3 Всё через VPN
     in-out property <int> page: 0;             // 0 Выходы, 1 Программы, 2 Сайты, 3 Настройки
     in-out property <int> settings-page: 0;    // 0 Порты, 1 Общие, 2 Журнал
+    in property <string> confirm-ok-text: @tr("Confirm");
     in property <string> message;
     in property <bool> message-bad;
 
@@ -926,21 +1008,89 @@ export component AppWindow inherits Window {
     // Внутреннее состояние интерфейса
     private property <string> hover-hint;
     private property <int> selected-port: -1;
+
+    // Выделение текста в ячейке таблицы (одна ячейка за раз): таблица, строка, колонка, границы в координатах
+    // строки; символы и «что-то выделено» задаёт Shuntway.
+    in-out property <string> sel-table;
+    in-out property <int> sel-row: -1;
+    in-out property <int> sel-col: -1;
+    in-out property <length> sel-x1;
+    in-out property <length> sel-x2;
+    in property <[string]> sel-chars;
+    in property <bool> sel-has;
+    callback sel-begin(string);
+    callback sel-char(int, bool);
+    callback sel-copy();
+    callback copy-value(string);
+    function sel-clear() {
+        root.sel-row = -1;
+        root.sel-col = -1;
+        root.sel-table = "";
+    }
+
+    // Подсказка у курсора: полная строка обрезанной ячейки (через полсекунды наведения).
+    private property <string> tip-text;
+    private property <length> tip-x;
+    private property <length> tip-y;
+    private property <bool> tip-show;
+    private property <bool> tip-wait;
+    function tip-request(t: string, x: length, y: length) {
+        if (t != root.tip-text) {
+            root.tip-text = t;
+            root.tip-show = false;
+            root.tip-wait = t != "";
+        }
+        root.tip-x = x;
+        root.tip-y = y;
+    }
+    function tip-hide() {
+        root.tip-text = "";
+        root.tip-show = false;
+        root.tip-wait = false;
+    }
+    tip-timer := Timer {
+        interval: 500ms;
+        running: root.tip-wait;
+        triggered => {
+            root.tip-wait = false;
+            root.tip-show = root.tip-text != "";
+        }
+    }
+
+    // Ширины колонок «Портов» (тянутся мышью и запоминаются; Shuntway ставит сохранённые).
+    in-out property <length> port-w-addr: 215px;
+    in-out property <length> port-w-name: 120px;
+    in-out property <length> port-w-proxy: 140px;
+    in-out property <length> port-w-group: 110px;
+    in-out property <length> port-w-ip: 110px;
+    in-out property <length> port-w-country: 95px;
+    callback col-saved(string, int);
     private property <int> selected-program: -1;
     private property <int> selected-site: -1;
 
     // Общие ширины колонок «Выходы» для шапки и строк
-    private property <length> exit-col-ip: 120px;
-    private property <length> exit-col-type: 70px;
-    private property <length> exit-col-ping: 150px;
-    private property <length> exit-col-port: 80px;
+    // Боковая панель в узком окне — не шире 220 (ширину, заданную пользователем, не меняем).
+    private property <bool> narrow: root.width < 1180px;
+    private property <length> side-w: root.narrow ? min(root.sidebar-width, 220px) : root.sidebar-width;
+    // Колонки «Выходов»: ширины тянутся мышью и запоминаются; ничего не скрывается — не влезли, таблица прокручивается
+    // вбок (решение пользователя 02.12).
+    in-out property <length> exit-w-addr: 200px;
+    in-out property <length> exit-w-used: 180px;
+    in-out property <length> exit-col-ip: 120px;
+    in-out property <length> exit-col-type: 70px;
+    in-out property <length> exit-col-country: 110px;
+    in-out property <length> exit-col-ping: 140px;
+    in-out property <length> exit-col-port: 130px;
     private property <length> exit-col-copy: 34px;
-    private property <length> exit-col-country: 110px;
-    private property <length> exit-col-used: root.group-is-assigned ? 180px : 0px;
-    // Ширина «Прокси» — остаток таблицы (14px — место под полосу прокрутки; одинаково в шапке и строках).
-    private property <length> exit-col-addr: max(150px, root.width - root.sidebar-width - 40px - 2px - 20px - 60px - 14px
-        - (root.group-is-assigned ? exit-col-used + 10px : 0px)
-        - exit-col-ip - exit-col-type - exit-col-country - exit-col-ping - exit-col-port - exit-col-copy);
+    private property <length> exit-col-used: root.group-is-assigned ? root.exit-w-used : 0px;
+    // Видимая ширина таблицы (как в разметке: отступы страницы, рамка, полоса прокрутки).
+    private property <length> exit-visible: root.width - root.side-w - 40px - 2px - 20px - 60px - 14px;
+    // Все колонки, кроме «Прокси», с промежутками.
+    private property <length> exit-rest: (root.group-is-assigned ? exit-col-used + 10px : 0px)
+        + exit-col-ip + exit-col-type + exit-col-country + exit-col-ping + exit-col-port + exit-col-copy;
+    // «Прокси» забирает лишнее место, но не уже своей ширины.
+    private property <length> exit-col-addr: max(root.exit-w-addr, root.exit-visible - root.exit-rest);
+    private property <length> exit-total: 12px + root.exit-col-addr + 10px * 6 + root.exit-rest + 8px;
 
     private property <[string]> fp-items: [
         "chrome", "firefox", "safari", "edge", "ios", "android", "360", "qq", "random", "randomized",
@@ -1051,6 +1201,12 @@ export component AppWindow inherits Window {
                 root.close-dialog();
                 return accept;
             }
+            // Ctrl+C (и «с» русской раскладки) при выделенном тексте ячейки — скопировать выделенное.
+            if (e.modifiers.control && !e.modifiers.alt && root.sel-has && root.sel-row >= 0
+                && (e.text == "c" || e.text == "C" || e.text == "с" || e.text == "С")) {
+                root.sel-copy();
+                return accept;
+            }
             if (e.modifiers.control && !e.modifiers.alt && root.latin-shortcut(e.text)) { return accept; }
             reject
         }
@@ -1064,8 +1220,8 @@ export component AppWindow inherits Window {
                 Rectangle { y: parent.height - 1px; height: 1px; background: P.line; }
 
                 HorizontalLayout {
-                    padding-left: 20px;
-                    padding-right: 20px;
+                    padding-left: 16px;
+                    padding-right: 16px;
                     spacing: 12px;
 
                     // Название слева
@@ -1078,7 +1234,7 @@ export component AppWindow inherits Window {
                         vertical-alignment: center;
                     }
 
-                    Rectangle { width: 48px; }
+                    Rectangle { width: 24px; }
 
                     // Вкладки — сразу после названия
                     HorizontalLayout {
@@ -1156,6 +1312,7 @@ export component AppWindow inherits Window {
                                     y: (parent.height - self.height) / 2;
                                 }
 
+                                // Подпись видна всегда (пользователь: самая важная надпись проекта).
                                 Text {
                                     text: @tr("Support");
                                     font-size: 13px;
@@ -1168,7 +1325,7 @@ export component AppWindow inherits Window {
                         mode-btn := Rectangle {
                             height: 32px;
                             y: (parent.height - self.height) / 2;
-                            min-width: mode-row.preferred-width + 24px;
+                            min-width: mode-row.preferred-width;
                             border-radius: 16px;
                             border-width: 1px;
                             border-color: mode-ta.has-hover ? #4a5a75 : P.border;
@@ -1228,7 +1385,7 @@ export component AppWindow inherits Window {
                         Rectangle {
                             height: 32px;
                             y: (parent.height - self.height) / 2;
-                            min-width: en-row.preferred-width + 24px;
+                            min-width: en-row.preferred-width;
                             border-radius: 16px;
                             border-width: root.enabled ? 0px : 1px;
                             border-color: P.popup-border;
@@ -1252,7 +1409,7 @@ export component AppWindow inherits Window {
                             }
 
                             en-row := HorizontalLayout {
-                                padding-left: 10px;
+                                padding-left: 12px;
                                 padding-right: 14px;
                                 spacing: 8px;
 
@@ -1287,7 +1444,7 @@ export component AppWindow inherits Window {
                 if root.page == 0: HorizontalLayout {
                     // Левая панель групп и подписок
                     Rectangle {
-                        width: root.sidebar-width;
+                        width: root.side-w;
                         horizontal-stretch: 0;
                         background: P.bg;
                         Rectangle { x: parent.width - 1px; width: 1px; background: resize-ta.has-hover || resize-ta.pressed ? P.accent : P.line; }
@@ -2326,7 +2483,14 @@ export component AppWindow inherits Window {
                         TableBox {
                             vertical-stretch: 1;
 
+                            // Колонки не влезли — таблица прокручивается вбок (ничего не скрывается).
+                            exits-sv := ScrollView {
+                                content-width: max(self.visible-width, root.exit-total);
+                                content-height: self.visible-height;
+
                             VerticalLayout {
+                                width: exits-sv.content-width;
+                                height: exits-sv.visible-height;
                                 // Шапка колонок
                                 Rectangle {
                                     height: 36px;
@@ -2342,39 +2506,39 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             width: root.exit-col-addr;
                                             // адрес
-                                            clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-w-addr; shown: root.exit-col-addr; least: 120px; done(w) => { root.col-saved("exits.addr", w / 1px); } }
                                         }
                                         if root.group-is-assigned: Rectangle {
                                             width: root.exit-col-used;
-                                            clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Used by"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-w-used; least: 80px; done(w) => { root.col-saved("exits.used", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-ip;
-                                            clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-ip; least: 70px; done(w) => { root.col-saved("exits.ip", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-type;
-                                            clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Type"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-type; least: 50px; done(w) => { root.col-saved("exits.type", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-country;
                                             // страна
-                                            clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Country"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-country; least: 60px; done(w) => { root.col-saved("exits.country", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-ping;
-                                            clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Latency"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-ping; least: 70px; done(w) => { root.col-saved("exits.ping", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-port;
-                                            clip: true;
-                                            Text { width: 100%; height: 100%; text: @tr("Port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            Text { width: 100%; height: 100%; text: @tr("Local port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-port; least: 80px; done(w) => { root.col-saved("exits.port", w / 1px); } }
                                         }
                                         Rectangle { width: root.exit-col-copy; }
                                     }
@@ -2409,10 +2573,20 @@ export component AppWindow inherits Window {
                                 ListView {
                                     vertical-stretch: 1;
 
-                                    for p in root.proxies: cm-proxy := ContextMenuArea {
+                                    for p[pi] in root.proxies: cm-proxy := ContextMenuArea {
                                         height: 36px;
+                                        // Колонка под курсором при правом щелчке — для «Копировать значение».
+                                        property <int> menu-col: -1;
 
                                         Menu {
+                                            if root.sel-table == "exits" && root.sel-row == pi && root.sel-has: MenuItem {
+                                                title: @tr("Copy selected");
+                                                activated => { root.sel-copy(); }
+                                            }
+                                            if cm-proxy.menu-col >= 0 && prow-ta.cell-text(cm-proxy.menu-col) != "": MenuItem {
+                                                title: @tr("Copy value");
+                                                activated => { root.copy-value(prow-ta.cell-text(cm-proxy.menu-col)); }
+                                            }
                                             if p.kind != 3: MenuItem {
                                                 title: @tr("Enable");
                                                 activated => { root.proxy-enable(p.id); }
@@ -2475,23 +2649,78 @@ export component AppWindow inherits Window {
 
                                             Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
 
+                                            // Строка: щелчок — выбрать, двойной — включить, правый — меню; протянуть по ячейке —
+                                            // выделить её текст; обрезанная ячейка — подсказка с полной строкой; над «Откликом» и
+                                            // «Портом» — их пояснения (как раньше).
                                             prow-ta := TouchArea {
+                                                property <bool> dragging;
+                                                function col-at(x: length) -> int {
+                                                    if (x >= ec6.x + ec6.width || x < ec0.x) { return -1; }
+                                                    return x >= ec6.x ? 6 : x >= ec5.x ? 5 : x >= ec4.x ? 4 : x >= ec3.x ? 3 : x >= ec2.x ? 2 : x < ec0.x + ec0.width ? 0 : -1;
+                                                }
+                                                function cell-text(c: int) -> string {
+                                                    return c == 0 ? p.addr : c == 2 ? p.exit-ip : c == 3 ? p.type : c == 4 ? p.country : c == 5 ? p.ping : c == 6 ? p.port : "";
+                                                }
+                                                function cell-x(c: int) -> length {
+                                                    return c == 0 ? ec0.x : c == 2 ? ec2.x : c == 3 ? ec3.x : c == 4 ? ec4.x : c == 5 ? ec5.x + ex5.x : ec6.x + ex6.x;
+                                                }
+                                                function cell-over(c: int) -> bool {
+                                                    return c == 0 ? ex0.overflows : c == 2 ? ex2.overflows : c == 3 ? ex3.overflows : c == 4 ? ex4.overflows : c == 5 ? ex5.overflows : c == 6 ? ex6.overflows : false;
+                                                }
+                                                function update-tip() {
+                                                    if (self.has-hover && !self.pressed && self.col-at(self.mouse-x) >= 0 && self.cell-over(self.col-at(self.mouse-x))) {
+                                                        root.tip-request(self.cell-text(self.col-at(self.mouse-x)), self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                    } else {
+                                                        root.tip-hide();
+                                                    }
+                                                    // Пояснения отклика и порта — внизу окна, как раньше.
+                                                    if (self.has-hover && self.col-at(self.mouse-x) == 5) { root.show-hint(p.ping-hint); } else { root.hide-hint(p.ping-hint); }
+                                                    if (self.has-hover && self.col-at(self.mouse-x) == 6) { root.show-hint(p.port-hint); } else { root.hide-hint(p.port-hint); }
+                                                }
                                                 pointer-event(e) => {
+                                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                                        self.dragging = false;
+                                                        root.sel-clear();
+                                                        root.tip-hide();
+                                                    }
+                                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging) {
+                                                        window-keys.focus();
+                                                    }
                                                     if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                                                         root.selected-proxy = p.id; root.select-proxy(p.id);
+                                                        cm-proxy.menu-col = self.col-at(self.mouse-x);
                                                         cm-proxy.show({ x: self.mouse-x, y: self.mouse-y });
                                                     }
                                                 }
+                                                moved => {
+                                                    if (self.pressed && !self.dragging && abs(self.mouse-x - self.pressed-x) > 3px && self.col-at(self.pressed-x) >= 0) {
+                                                        self.dragging = true;
+                                                        root.selected-proxy = p.id;
+                                                        root.select-proxy(p.id);
+                                                        root.sel-table = "exits";
+                                                        root.sel-row = pi;
+                                                        root.sel-col = self.col-at(self.pressed-x);
+                                                        root.sel-x1 = self.pressed-x;
+                                                        root.sel-begin(self.cell-text(self.col-at(self.pressed-x)));
+                                                    }
+                                                    if (self.dragging) {
+                                                        root.sel-x2 = self.mouse-x;
+                                                    }
+                                                }
                                                 clicked => {
-                                                    root.selected-proxy = p.id;
-                                                    root.select-proxy(p.id);
-                                                    proxy-keys.focus();
+                                                    if (!self.dragging) {
+                                                        root.selected-proxy = p.id;
+                                                        root.select-proxy(p.id);
+                                                        proxy-keys.focus();
+                                                    }
                                                 }
                                                 double-clicked => {
                                                     if (p.kind != 3) {
                                                         root.proxy-enable(p.id);
                                                     }
                                                 }
+                                                changed mouse-x => { self.update-tip(); }
+                                                changed has-hover => { self.update-tip(); }
                                             }
 
                                             HorizontalLayout {
@@ -2500,22 +2729,23 @@ export component AppWindow inherits Window {
                                                 padding-right: 8px;
                                                 spacing: 10px;
 
-                                                Rectangle {
+                                                ec0 := Rectangle {
                                                     width: root.exit-col-addr;
                                                     // адрес
                                                     clip: true;
                                                     HorizontalLayout {
                                                         spacing: 6px;
-                                                        Text {
+                                                        ex0 := Cell {
                                                             horizontal-stretch: 1;
                                                             min-width: 0px;
                                                             text: p.addr;
-                                                            font-family: "Segoe UI";
-                                                            font-size: 13px;
                                                             font-weight: p.active ? 600 : 400;
-                                                            color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.text);
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
+                                                            text-color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.text);
+                                                            selecting: root.sel-table == "exits" && root.sel-row == pi && root.sel-col == 0;
+                                                            chars: root.sel-chars;
+                                                            sel-from: root.sel-x1 - prow-ta.cell-x(0);
+                                                            sel-to: root.sel-x2 - prow-ta.cell-x(0);
+                                                            char-selected(k, on) => { root.sel-char(k, on); }
                                                         }
                                                         if p.auto-pick: Rectangle {
                                                             y: (parent.height - self.height) / 2;
@@ -2580,71 +2810,52 @@ export component AppWindow inherits Window {
                                                     }
                                                 }
 
-                                                Rectangle {
+                                                ec2 := Rectangle {
                                                     width: root.exit-col-ip;
-                                                    clip: true;
-                                                    Text {
-                                                        width: 100%;
-                                                        height: 100%;
+                                                    ex2 := Cell {
                                                         text: p.exit-ip;
-                                                        font-family: "Segoe UI";
-                                                        font-size: 13px;
                                                         font-weight: p.active ? 600 : 400;
-                                                        color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.text);
-                                                        vertical-alignment: center;
-                                                        overflow: elide;
+                                                        text-color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.text);
+                                                        selecting: root.sel-table == "exits" && root.sel-row == pi && root.sel-col == 2;
+                                                            chars: root.sel-chars;
+                                                            sel-from: root.sel-x1 - prow-ta.cell-x(2);
+                                                            sel-to: root.sel-x2 - prow-ta.cell-x(2);
+                                                            char-selected(k, on) => { root.sel-char(k, on); }
                                                     }
                                                 }
 
-                                                Rectangle {
+                                                ec3 := Rectangle {
                                                     width: root.exit-col-type;
-                                                    clip: true;
-                                                    Text {
-                                                        width: 100%;
-                                                        height: 100%;
+                                                    ex3 := Cell {
                                                         text: p.type;
-                                                        font-size: 13px;
                                                         font-weight: p.active ? 600 : 400;
-                                                        color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.muted);
-                                                        vertical-alignment: center;
-                                                        overflow: elide;
+                                                        text-color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.muted);
+                                                        selecting: root.sel-table == "exits" && root.sel-row == pi && root.sel-col == 3;
+                                                            chars: root.sel-chars;
+                                                            sel-from: root.sel-x1 - prow-ta.cell-x(3);
+                                                            sel-to: root.sel-x2 - prow-ta.cell-x(3);
+                                                            char-selected(k, on) => { root.sel-char(k, on); }
                                                     }
                                                 }
 
-                                                Rectangle {
+                                                ec4 := Rectangle {
                                                     width: root.exit-col-country;
-                                                    // страна
-                                                    clip: true;
-                                                    Text {
-                                                        width: 100%;
-                                                        height: 100%;
+                                                    ex4 := Cell {
                                                         text: p.country;
-                                                        font-size: 13px;
                                                         font-weight: p.active ? 600 : 400;
-                                                        color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.muted);
-                                                        vertical-alignment: center;
-                                                        overflow: elide;
+                                                        text-color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.muted);
+                                                        selecting: root.sel-table == "exits" && root.sel-row == pi && root.sel-col == 4;
+                                                            chars: root.sel-chars;
+                                                            sel-from: root.sel-x1 - prow-ta.cell-x(4);
+                                                            sel-to: root.sel-x2 - prow-ta.cell-x(4);
+                                                            char-selected(k, on) => { root.sel-char(k, on); }
                                                     }
                                                 }
 
                                                 // Отклик + кнопка ↻ у выбранной строки + подсказка ping-hint
-                                                Rectangle {
+                                                ec5 := Rectangle {
                                                     width: root.exit-col-ping;
                                                     clip: true;
-
-                                                    TouchArea {
-                                                        clicked => {
-                                                            root.selected-proxy = p.id;
-                                                            root.select-proxy(p.id);
-                                                        }
-                                                        changed has-hover => {
-                                                            if self.has-hover {
-                                                                root.show-hint(p.ping-hint);
-                                                            } else {
-                                                                root.hide-hint(p.ping-hint);
-                                                            }
-                                                        }
-                                                    }
 
                                                     HorizontalLayout {
                                                         spacing: 6px;
@@ -2655,13 +2866,17 @@ export component AppWindow inherits Window {
                                                             y: (parent.height - self.height) / 2;
                                                         }
 
-                                                        Text {
+                                                        ex5 := Cell {
+                                                            horizontal-stretch: 1;
+                                                            min-width: 0px;
                                                             text: p.checking ? "…" : p.ping;
-                                                            font-size: 13px;
                                                             font-weight: p.active ? 600 : 400;
-                                                            color: p.kind == 3 ? P.dim : (p.kind == 1 && !p.active ? P.dim : (p.active ? P.row-active-text : P.text));
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
+                                                            text-color: p.kind == 3 ? P.dim : (p.kind == 1 && !p.active ? P.dim : (p.active ? P.row-active-text : P.text));
+                                                            selecting: root.sel-table == "exits" && root.sel-row == pi && root.sel-col == 5;
+                                                            chars: root.sel-chars;
+                                                            sel-from: root.sel-x1 - prow-ta.cell-x(5);
+                                                            sel-to: root.sel-x2 - prow-ta.cell-x(5);
+                                                            char-selected(k, on) => { root.sel-char(k, on); }
                                                         }
 
                                                         if p.id == root.selected-proxy && p.kind != 1 && p.kind != 3: Rectangle {
@@ -2688,23 +2903,9 @@ export component AppWindow inherits Window {
                                                 }
 
                                                 // Порт + точка + подсказка port-hint
-                                                Rectangle {
+                                                ec6 := Rectangle {
                                                     width: root.exit-col-port;
                                                     clip: true;
-
-                                                    port-cell-ta := TouchArea {
-                                                        clicked => {
-                                                            root.selected-proxy = p.id;
-                                                            root.select-proxy(p.id);
-                                                        }
-                                                        changed has-hover => {
-                                                            if self.has-hover {
-                                                                root.show-hint(p.port-hint);
-                                                            } else {
-                                                                root.hide-hint(p.port-hint);
-                                                            }
-                                                        }
-                                                    }
 
                                                     HorizontalLayout {
                                                         spacing: 6px;
@@ -2715,14 +2916,17 @@ export component AppWindow inherits Window {
                                                             y: (parent.height - self.height) / 2;
                                                         }
 
-                                                        Text {
+                                                        ex6 := Cell {
+                                                            horizontal-stretch: 1;
+                                                            min-width: 0px;
                                                             text: p.port;
-                                                            font-family: "Segoe UI";
-                                                            font-size: 13px;
                                                             font-weight: p.active ? 600 : 400;
-                                                            color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.text);
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
+                                                            text-color: p.kind == 3 ? P.dim : (p.active ? P.row-active-text : P.text);
+                                                            selecting: root.sel-table == "exits" && root.sel-row == pi && root.sel-col == 6;
+                                                            chars: root.sel-chars;
+                                                            sel-from: root.sel-x1 - prow-ta.cell-x(6);
+                                                            sel-to: root.sel-x2 - prow-ta.cell-x(6);
+                                                            char-selected(k, on) => { root.sel-char(k, on); }
                                                         }
                                                     }
                                                 }
@@ -2742,6 +2946,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -2964,7 +3169,8 @@ export component AppWindow inherits Window {
                                                             text: pr.target;
                                                             font-family: "Segoe UI";
                                                             font-size: pr.target == @tr("Direct") ? 13px : 12.5px;
-                                                            color: P.text;
+                                                            // «Нет выхода» (сервер убран провайдером) — заметно: нужно выбрать новый.
+                                                            color: pr.target == @tr("No exit") ? P.warn-text : P.text;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
@@ -2972,7 +3178,7 @@ export component AppWindow inherits Window {
                                                         if pr.target-hint != "": Text {
                                                             text: pr.target-hint;
                                                             font-size: 12px;
-                                                            color: P.dim;
+                                                            color: pr.target == @tr("No exit") ? P.warn-text : P.dim;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
@@ -3200,14 +3406,14 @@ export component AppWindow inherits Window {
                                                             text: s.target;
                                                             font-family: "Segoe UI";
                                                             font-size: s.target == @tr("Direct") ? 13px : 12.5px;
-                                                            color: P.text;
+                                                            color: s.target == @tr("No exit") ? P.warn-text : P.text;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
                                                         if s.target-hint != "": Text {
                                                             text: s.target-hint;
                                                             font-size: 12px;
-                                                            color: P.dim;
+                                                            color: s.target == @tr("No exit") ? P.warn-text : P.dim;
                                                             vertical-alignment: center;
                                                             overflow: elide;
                                                         }
@@ -3282,213 +3488,294 @@ export component AppWindow inherits Window {
                             TableBox {
                                 vertical-stretch: 1;
 
-                                VerticalLayout {
-                                    Rectangle {
-                                        height: 36px;
-                                        background: P.panel-head;
-                                        Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+                                // Колонки не влезли в окно — таблица прокручивается вбок (ничего не скрывается).
+                                ports-sv := ScrollView {
+                                    property <length> total: 12px + root.port-w-addr + 10px + root.port-w-name + 10px + root.port-w-proxy + 10px + root.port-w-group + 10px
+                                        + root.port-w-ip + 10px + root.port-w-country + 8px;
+                                    // Лишнее место (окно шире колонок) — колонке «Название».
+                                    property <length> extra: max(0px, self.visible-width - self.total);
+                                    content-width: max(self.visible-width, self.total);
+                                    content-height: self.visible-height;
 
-                                        HorizontalLayout {
-                                            padding-left: 12px;
-                                            padding-right: 8px;
-                                            spacing: 10px;
+                                    VerticalLayout {
+                                        width: ports-sv.content-width;
+                                        height: ports-sv.visible-height;
 
-                                            Rectangle {
-                                                width: 165px;
-                                                clip: true;
-                                                Text { width: 100%; height: 100%; text: @tr("Port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
-                                            }
-                                            Rectangle {
-                                                horizontal-stretch: 1;
-                                                min-width: 0px;
-                                                clip: true;
-                                                Text { width: 100%; height: 100%; text: @tr("Name"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
-                                            }
-                                            Rectangle {
-                                                width: 170px;
-                                                clip: true;
-                                                Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
-                                            }
-                                            Rectangle {
-                                                width: 130px;
-                                                clip: true;
-                                                Text { width: 100%; height: 100%; text: @tr("Group"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
-                                            }
-                                            Rectangle {
-                                                width: 120px;
-                                                clip: true;
-                                                Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
-                                            }
-                                            Rectangle { width: 34px; }
-                                        }
-                                    }
-
-                                    if root.ports.length == 0: Rectangle {
-                                        height: 36px;
-                                        Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
-                                        Text {
-                                            x: 12px;
-                                            text: @tr("No ports");
-                                            font-size: 13px;
-                                            color: P.dim;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-
-                                    ListView {
-                                        vertical-stretch: 1;
-
-                                        for p[i] in root.ports: cm-port := ContextMenuArea {
+                                        Rectangle {
                                             height: 36px;
+                                            background: P.panel-head;
+                                            Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
 
-                                            Menu {
-                                                MenuItem {
-                                                    title: @tr("Edit…");
-                                                    activated => { root.port-edit(i); }
+                                            HorizontalLayout {
+                                                padding-left: 12px;
+                                                padding-right: 8px;
+                                                spacing: 10px;
+
+                                                Rectangle {
+                                                    width: root.port-w-addr;
+                                                    Text { width: 100%; height: 100%; text: @tr("Local port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-addr; least: 150px; done(w) => { root.col-saved("ports.addr", w / 1px); } }
                                                 }
-                                                MenuItem {
-                                                    title: @tr("Change proxy…");
-                                                    activated => { root.port-change-proxy(i); }
+                                                Rectangle {
+                                                    width: root.port-w-name + ports-sv.extra;
+                                                    Text { width: 100%; height: 100%; text: @tr("Name"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-name; least: 70px; done(w) => { root.col-saved("ports.name", w / 1px); } }
                                                 }
-                                                MenuItem {
-                                                    title: @tr("Check");
-                                                    activated => { root.port-check(i); }
+                                                Rectangle {
+                                                    width: root.port-w-proxy;
+                                                    Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-proxy; least: 70px; done(w) => { root.col-saved("ports.proxy", w / 1px); } }
                                                 }
-                                                MenuItem {
-                                                    title: @tr("Copy address");
-                                                    activated => { root.port-copy(i); }
+                                                Rectangle {
+                                                    width: root.port-w-group;
+                                                    Text { width: 100%; height: 100%; text: @tr("Group"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-group; least: 70px; done(w) => { root.col-saved("ports.group", w / 1px); } }
                                                 }
-                                                MenuItem {
-                                                    title: @tr("Delete port");
-                                                    activated => { root.port-delete(i); }
+                                                Rectangle {
+                                                    width: root.port-w-ip;
+                                                    Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-ip; least: 70px; done(w) => { root.col-saved("ports.ip", w / 1px); } }
+                                                }
+                                                Rectangle {
+                                                    width: root.port-w-country;
+                                                    Text { width: 100%; height: 100%; text: @tr("Country"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-country; least: 60px; done(w) => { root.col-saved("ports.country", w / 1px); } }
                                                 }
                                             }
+                                        }
 
-                                            Rectangle {
+                                        if root.ports.length == 0: Rectangle {
+                                            height: 36px;
+                                            Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
+                                            Text {
+                                                x: 12px;
+                                                text: @tr("No ports");
+                                                font-size: 13px;
+                                                color: P.dim;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+
+                                        ListView {
+                                            vertical-stretch: 1;
+
+                                            for p[i] in root.ports: cm-port := ContextMenuArea {
                                                 height: 36px;
-                                                clip: true;
-                                                background: root.selected-port == i
-                                                    ? P.row-sel
-                                                    : (port-row-ta.has-hover ? #191c21 : transparent);
+                                                // Колонка под курсором при правом щелчке — для «Копировать значение».
+                                                property <int> menu-col: -1;
 
-                                                Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
-
-                                                port-row-ta := TouchArea {
-                                                    pointer-event(e) => {
-                                                        if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
-                                                            root.selected-port = i;
-                                                            cm-port.show({ x: self.mouse-x, y: self.mouse-y });
-                                                        }
+                                                Menu {
+                                                    if root.sel-table == "ports" && root.sel-row == i && root.sel-has: MenuItem {
+                                                        title: @tr("Copy selected");
+                                                        activated => { root.sel-copy(); }
                                                     }
-                                                    clicked => { root.selected-port = i; }
-                                                    double-clicked => { root.port-edit(i); }
-                                                    changed has-hover => {
-                                                        if self.has-hover {
-                                                            root.show-hint(p.hint);
-                                                        } else {
-                                                            root.hide-hint(p.hint);
-                                                        }
+                                                    if cm-port.menu-col >= 0: MenuItem {
+                                                        title: @tr("Copy value");
+                                                        activated => { root.copy-value(port-ta.cell-text(cm-port.menu-col)); }
+                                                    }
+                                                    MenuItem {
+                                                        title: @tr("Edit…");
+                                                        activated => { root.port-edit(i); }
+                                                    }
+                                                    MenuItem {
+                                                        title: @tr("Change proxy…");
+                                                        activated => { root.port-change-proxy(i); }
+                                                    }
+                                                    MenuItem {
+                                                        title: @tr("Check");
+                                                        activated => { root.port-check(i); }
+                                                    }
+                                                    MenuItem {
+                                                        title: @tr("Copy address");
+                                                        activated => { root.port-copy(i); }
+                                                    }
+                                                    MenuItem {
+                                                        title: @tr("Delete port");
+                                                        activated => { root.port-delete(i); }
                                                     }
                                                 }
 
-                                                HorizontalLayout {
-                                                    padding-left: 12px;
-                                                    padding-right: 8px;
-                                                    spacing: 10px;
+                                                Rectangle {
+                                                    height: 36px;
+                                                    clip: true;
+                                                    background: root.selected-port == i
+                                                        ? P.row-sel
+                                                        : (port-ta.has-hover ? #191c21 : transparent);
 
-                                                    Rectangle {
-                                                        width: 165px;
-                                                        clip: true;
+                                                    Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
 
-                                                        HorizontalLayout {
-                                                            spacing: 6px;
-                                                            alignment: start;
-
-                                                            if p.state != 0: StatusDot {
-                                                                state: p.state;
-                                                                y: (parent.height - self.height) / 2;
+                                                    // Строка: щелчок — выбрать, двойной — изменить, правый — меню; протянуть по ячейке —
+                                                    // выделить её текст; навести на обрезанную — подсказка с полной строкой.
+                                                    port-ta := TouchArea {
+                                                        property <bool> dragging;
+                                                        function col-at(x: length) -> int {
+                                                            if (x >= pc5.x + pc5.width || x < pc0.x || (x >= pc0.x + px0.x + px0.width && x < pc1.x)) { return -1; }
+                                                            return x >= pc5.x ? 5 : x >= pc4.x ? 4 : x >= pc3.x ? 3 : x >= pc2.x ? 2 : x >= pc1.x ? 1 : 0;
+                                                        }
+                                                        function cell-text(c: int) -> string {
+                                                            return c == 0 ? p.addr : c == 1 ? p.name : c == 2 ? p.proxy : c == 3 ? p.group : c == 4 ? p.exit-ip : c == 5 ? p.country : "";
+                                                        }
+                                                        function cell-x(c: int) -> length {
+                                                            return c == 0 ? pc0.x + px0.x : c == 1 ? pc1.x : c == 2 ? pc2.x : c == 3 ? pc3.x : c == 4 ? pc4.x : pc5.x;
+                                                        }
+                                                        function cell-over(c: int) -> bool {
+                                                            return c == 0 ? px0.overflows : c == 1 ? px1.overflows : c == 2 ? px2.overflows : c == 3 ? px3.overflows : c == 4 ? px4.overflows : c == 5 ? px5.overflows : false;
+                                                        }
+                                                        function update-tip() {
+                                                            if (self.has-hover && !self.pressed && self.col-at(self.mouse-x) >= 0 && self.cell-over(self.col-at(self.mouse-x))) {
+                                                                root.tip-request(self.cell-text(self.col-at(self.mouse-x)), self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                            } else {
+                                                                root.tip-hide();
                                                             }
-
-                                                            Text {
-                                                                text: p.addr;
-                                                                font-family: "Segoe UI";
-                                                                font-size: 13px;
-                                                                color: P.text;
-                                                                vertical-alignment: center;
-                                                                overflow: elide;
+                                                        }
+                                                        pointer-event(e) => {
+                                                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                                                self.dragging = false;
+                                                                root.sel-clear();
+                                                                root.tip-hide();
+                                                            }
+                                                            if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging) {
+                                                                window-keys.focus();
+                                                            }
+                                                            if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
+                                                                root.selected-port = i;
+                                                                cm-port.menu-col = self.col-at(self.mouse-x);
+                                                                cm-port.show({ x: self.mouse-x, y: self.mouse-y });
                                                             }
                                                         }
-                                                    }
-
-                                                    Rectangle {
-                                                        horizontal-stretch: 1;
-                                                        min-width: 0px;
-                                                        clip: true;
-                                                        Text {
-                                                            width: 100%;
-                                                            height: 100%;
-                                                            text: p.name;
-                                                            font-size: 13px;
-                                                            color: P.text;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
+                                                        moved => {
+                                                            if (self.pressed && !self.dragging && abs(self.mouse-x - self.pressed-x) > 3px && self.col-at(self.pressed-x) >= 0) {
+                                                                self.dragging = true;
+                                                                root.selected-port = i;
+                                                                root.sel-table = "ports";
+                                                                root.sel-row = i;
+                                                                root.sel-col = self.col-at(self.pressed-x);
+                                                                root.sel-x1 = self.pressed-x;
+                                                                root.sel-begin(self.cell-text(self.col-at(self.pressed-x)));
+                                                            }
+                                                            if (self.dragging) {
+                                                                root.sel-x2 = self.mouse-x;
+                                                            }
+                                                        }
+                                                        clicked => {
+                                                            if (!self.dragging) {
+                                                                root.selected-port = i;
+                                                            }
+                                                        }
+                                                        double-clicked => { root.port-edit(i); }
+                                                        changed mouse-x => { self.update-tip(); }
+                                                        changed has-hover => {
+                                                            if self.has-hover {
+                                                                root.show-hint(p.hint);
+                                                            } else {
+                                                                root.hide-hint(p.hint);
+                                                            }
+                                                            self.update-tip();
                                                         }
                                                     }
 
-                                                    Rectangle {
-                                                        width: 170px;
-                                                        clip: true;
-                                                        Text {
-                                                            width: 100%;
-                                                            height: 100%;
-                                                            text: p.proxy;
-                                                            font-family: "Segoe UI";
-                                                            font-size: 13px;
-                                                            color: P.text-soft;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
-                                                    }
+                                                    HorizontalLayout {
+                                                        padding-left: 12px;
+                                                        padding-right: 8px;
+                                                        spacing: 10px;
 
-                                                    Rectangle {
-                                                        width: 130px;
-                                                        clip: true;
-                                                        Text {
-                                                            width: 100%;
-                                                            height: 100%;
-                                                            text: p.group;
-                                                            font-size: 13px;
-                                                            color: P.muted;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
+                                                        pc0 := Rectangle {
+                                                            width: root.port-w-addr;
+                                                            clip: true;
+                                                            HorizontalLayout {
+                                                                spacing: 6px;
+                                                                alignment: start;
+                                                                if p.state != 0: StatusDot {
+                                                                    state: p.state;
+                                                                    y: (parent.height - self.height) / 2;
+                                                                }
+                                                                px0 := Cell {
+                                                                    horizontal-stretch: 1;
+                                                                    text: p.addr;
+                                                                    selecting: root.sel-table == "ports" && root.sel-row == i && root.sel-col == 0;
+                                                                    chars: root.sel-chars;
+                                                                    sel-from: root.sel-x1 - port-ta.cell-x(0);
+                                                                    sel-to: root.sel-x2 - port-ta.cell-x(0);
+                                                                    char-selected(k, on) => { root.sel-char(k, on); }
+                                                                }
+                                                                // Проверить и скопировать адрес — рядом с адресом, видны без прокрутки.
+                                                                CopyIconBtn {
+                                                                    y: (parent.height - self.height) / 2;
+                                                                    tip: @tr("Check");
+                                                                    icon: "M20 12a8 8 0 1 1-2.34-5.66 M20 4v5h-5";
+                                                                    clicked => { root.port-check(i); }
+                                                                    hovered(t) => { root.show-hint(t); }
+                                                                    unhovered(t) => { root.hide-hint(t); }
+                                                                }
+                                                                CopyIconBtn {
+                                                                    y: (parent.height - self.height) / 2;
+                                                                    tip: @tr("Copy port address");
+                                                                    clicked => { root.port-copy(i); }
+                                                                    hovered(t) => { root.show-hint(t); }
+                                                                    unhovered(t) => { root.hide-hint(t); }
+                                                                }
+                                                            }
                                                         }
-                                                    }
+                                                        pc1 := Rectangle {
+                                                            width: root.port-w-name + ports-sv.extra;
+                                                            px1 := Cell {
+                                                                text: p.name;
+                                                                selecting: root.sel-table == "ports" && root.sel-row == i && root.sel-col == 1;
+                                                                chars: root.sel-chars;
+                                                                sel-from: root.sel-x1 - port-ta.cell-x(1);
+                                                                sel-to: root.sel-x2 - port-ta.cell-x(1);
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        }
+                                                        pc2 := Rectangle {
+                                                            width: root.port-w-proxy;
+                                                            px2 := Cell {
+                                                                text: p.proxy;
+                                                                text-color: p.proxy == @tr("No exit") ? P.warn-text : P.text-soft;
+                                                                selecting: root.sel-table == "ports" && root.sel-row == i && root.sel-col == 2;
+                                                                chars: root.sel-chars;
+                                                                sel-from: root.sel-x1 - port-ta.cell-x(2);
+                                                                sel-to: root.sel-x2 - port-ta.cell-x(2);
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        }
+                                                        pc3 := Rectangle {
+                                                            width: root.port-w-group;
+                                                            px3 := Cell {
+                                                                text: p.group;
+                                                                text-color: p.proxy == @tr("No exit") ? P.warn-text : P.muted;
+                                                                selecting: root.sel-table == "ports" && root.sel-row == i && root.sel-col == 3;
+                                                                chars: root.sel-chars;
+                                                                sel-from: root.sel-x1 - port-ta.cell-x(3);
+                                                                sel-to: root.sel-x2 - port-ta.cell-x(3);
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        }
+                                                        pc4 := Rectangle {
+                                                            width: root.port-w-ip;
+                                                            px4 := Cell {
+                                                                text: p.exit-ip;
+                                                                text-color: P.text-soft;
+                                                                selecting: root.sel-table == "ports" && root.sel-row == i && root.sel-col == 4;
+                                                                chars: root.sel-chars;
+                                                                sel-from: root.sel-x1 - port-ta.cell-x(4);
+                                                                sel-to: root.sel-x2 - port-ta.cell-x(4);
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        }
+                                                        pc5 := Rectangle {
+                                                            width: root.port-w-country;
+                                                            px5 := Cell {
+                                                                text: p.country;
+                                                                text-color: P.text-soft;
+                                                                selecting: root.sel-table == "ports" && root.sel-row == i && root.sel-col == 5;
+                                                                chars: root.sel-chars;
+                                                                sel-from: root.sel-x1 - port-ta.cell-x(5);
+                                                                sel-to: root.sel-x2 - port-ta.cell-x(5);
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        }
 
-                                                    Rectangle {
-                                                        width: 120px;
-                                                        clip: true;
-                                                        Text {
-                                                            width: 100%;
-                                                            height: 100%;
-                                                            text: p.exit-ip;
-                                                            font-family: "Segoe UI";
-                                                            font-size: 13px;
-                                                            color: P.text-soft;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
-                                                    }
-
-                                                    Rectangle {
-                                                        width: 34px;
-                                                        CopyIconBtn {
-                                                            x: (parent.width - self.width) / 2;
-                                                            y: (parent.height - self.height) / 2;
-                                                            tip: @tr("Copy port address");
-                                                            clicked => { root.port-copy(i); }
-                                                            hovered(t) => { root.show-hint(t); }
-                                                            unhovered(t) => { root.hide-hint(t); }
-                                                        }
                                                     }
                                                 }
                                             }
@@ -4095,29 +4382,6 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-            }
-        }
-
-        // ── Всплывающая плашка: сообщение (или подсказка при наведении) — поверх, разметку не сдвигает.
-        if root.message != "" || root.hover-hint != "": Rectangle {
-            width: min(toast-txt.preferred-width + 32px, root.width - 40px);
-            height: toast-txt.preferred-height + 18px;
-            x: (root.width - self.width) / 2;
-            y: root.height - self.height - 18px - 26px;
-            border-radius: 8px;
-            border-width: 1px;
-            border-color: root.message == "" ? P.border : (root.message-bad ? #6a4028 : #27543c);
-            background: root.message == "" ? #1d2026 : (root.message-bad ? #2e1f1a : #182b22);
-            drop-shadow-blur: 12px;
-            drop-shadow-color: #00000080;
-            toast-txt := Text {
-                x: 16px;
-                width: parent.width - 32px;
-                text: root.message != "" ? root.message : root.hover-hint;
-                font-size: 13px;
-                color: root.message == "" ? P.muted : (root.message-bad ? P.warn-text : P.ok-text);
-                wrap: word-wrap;
-                vertical-alignment: center;
             }
         }
 
@@ -5401,7 +5665,7 @@ export component AppWindow inherits Window {
                         alignment: end;
 
                         AppButton { text: @tr("Cancel"); ghost: true; clicked => { root.close-dialog(); } }
-                        AppButton { text: @tr("Confirm"); primary: true; clicked => { root.confirm-ok(); } }
+                        AppButton { text: root.confirm-ok-text; primary: true; clicked => { root.confirm-ok(); } }
                     }
                 }
             }
@@ -5711,6 +5975,52 @@ export component AppWindow inherits Window {
                         AppButton { text: @tr("Save"); primary: true; clicked => { root.group-settings-ok(); } }
                     }
                 }
+            }
+        }
+
+        // ── Всплывающая плашка: сообщение (или подсказка при наведении) — поверх всего, и диалогов тоже (ошибка действия в диалоге видна), разметку не сдвигает.
+        if root.message != "" || root.hover-hint != "": Rectangle {
+            width: min(toast-txt.preferred-width + 32px, root.width - 40px);
+            height: toast-txt.preferred-height + 18px;
+            x: (root.width - self.width) / 2;
+            y: root.height - self.height - 18px - 26px;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: root.message == "" ? P.border : (root.message-bad ? #6a4028 : #27543c);
+            background: root.message == "" ? #1d2026 : (root.message-bad ? #2e1f1a : #182b22);
+            drop-shadow-blur: 12px;
+            drop-shadow-color: #00000080;
+            toast-txt := Text {
+                x: 16px;
+                width: parent.width - 32px;
+                text: root.message != "" ? root.message : root.hover-hint;
+                font-size: 13px;
+                color: root.message == "" ? P.muted : (root.message-bad ? P.warn-text : P.ok-text);
+                wrap: word-wrap;
+                vertical-alignment: center;
+            }
+        }
+
+        // ── Подсказка у курсора: полная строка обрезанной ячейки таблицы.
+        if root.tip-show: Rectangle {
+            width: min(tip-t.preferred-width + 20px, root.width - 40px);
+            height: tip-t.preferred-height + 12px;
+            x: max(8px, min(root.tip-x + 12px, root.width - self.width - 8px));
+            y: root.tip-y + 22px + self.height > root.height - 8px ? max(8px, root.tip-y - self.height - 8px) : root.tip-y + 22px;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: P.popup-border;
+            background: P.popup;
+            drop-shadow-blur: 10px;
+            drop-shadow-color: #00000080;
+            tip-t := Text {
+                x: 10px;
+                width: parent.width - 20px;
+                text: root.tip-text;
+                font-size: 12px;
+                color: P.text;
+                wrap: word-wrap;
+                vertical-alignment: center;
             }
         }
     }

@@ -210,6 +210,10 @@ pub fn update_tray(a: &App) {
 /// пары «название\0*.расширение\0», в конце `\0`.
 pub fn file_dialog(save: bool, filter: &str, title: &str, default_name: &str) -> Option<String> {
     let mut d = rfd::FileDialog::new().set_title(title);
+    // Начинать с домашней папки, а не с папки, откуда запущена программа (у AppImage — случайная).
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        d = d.set_directory(home);
+    }
     let parts: Vec<&str> = filter.split('\0').filter(|s| !s.is_empty()).collect();
     for pair in parts.chunks(2) {
         if let [name, pattern] = pair {
@@ -337,7 +341,11 @@ pub fn linux_main() {
         send(serde_json::json!({ "cmd": "show" }));
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
+    // Свой файл: у AppImage — сам AppImage (`$APPIMAGE`), а не временная папка внутри него: его обновляют и
+    // перезапускают.
+    if let Some(exe) = std::env::var_os("APPIMAGE").filter(|p| !p.is_empty()).map(std::path::PathBuf::from).or_else(|| std::env::current_exe().ok()) {
+        // Остаток прошлого обновления (`.old` / `.new` рядом) — убрать.
+        shuntway::selfupdate::cleanup(&exe);
         EXE.set(exe).ok();
     }
     engine::init(App::load(), on_note);

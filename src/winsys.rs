@@ -321,6 +321,79 @@ pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
     unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.message())
 }
 
+/// Папка установки — `C:\\Program Files\\Shuntway`: пишет туда только администратор, поэтому программу с правами
+/// администратора (и её Xray) не подменить программой без прав.
+pub fn install_dir() -> Option<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT};
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s.map(|s| std::path::PathBuf::from(s).join("Shuntway"))
+    })
+    .clone()
+}
+
+/// Запущена ли эта копия из папки установки (сравнение без учёта регистра — пути Windows).
+pub fn running_installed() -> bool {
+    let (Some(dir), Ok(me)) = (install_dir(), std::env::current_exe()) else { return false };
+    me.parent().is_some_and(|p| p.to_string_lossy().to_lowercase() == dir.to_string_lossy().to_lowercase())
+}
+
+/// Версия программы `exe` (`shuntway.exe --version`), без окна.
+pub fn exe_version(exe: &std::path::Path) -> Option<String> {
+    let out = Command::new(exe).arg("--version").creation_flags(NO_WINDOW).output().ok()?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
+}
+
+/// Поставить себя в `dir` (с правами администратора): `shuntway.exe` (прежний — в `.old`, он мог быть запущен),
+/// `shuntway-cli.exe` рядом (если есть), скачанные версии Xray из `%LOCALAPPDATA%`, ярлыки «Shuntway» на рабочем
+/// столе и в меню «Пуск». Возвращает путь установленного `shuntway.exe`.
+pub fn install_self(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let target = dir.join("shuntway.exe");
+    if target.exists() {
+        let old = dir.join("shuntway.exe.old");
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&target, &old).map_err(|e| format!("{}: {e}", target.display()))?;
+    }
+    std::fs::copy(&me, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if let Some(cli) = me.parent().map(|p| p.join("shuntway-cli.exe")).filter(|p| p.is_file()) {
+        let _ = std::fs::copy(&cli, dir.join("shuntway-cli.exe"));
+    }
+    // Уже скачанный Xray — не качать заново.
+    let from = crate::paths::local_dir().join("core");
+    for e in std::fs::read_dir(&from).into_iter().flatten().flatten() {
+        let dst = dir.join("core").join(e.file_name());
+        if e.path().is_dir() && !dst.exists() {
+            let _ = copy_dir(&e.path(), &dst);
+        }
+    }
+    let icon = target.clone();
+    for desktop in [true, false] {
+        if let Some(d) = shell_folder(desktop) {
+            let _ = create_shortcut(&d.join("Shuntway.lnk"), &target, "", &icon, "Shuntway");
+        }
+    }
+    Ok(target)
+}
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)?.flatten() {
+        let dst = to.join(e.file_name());
+        if e.path().is_dir() {
+            copy_dir(&e.path(), &dst)?;
+        } else {
+            std::fs::copy(e.path(), dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// Папка рабочего стола (`desktop`) или меню «Пуск» → «Программы» этого пользователя.
 pub fn shell_folder(desktop: bool) -> Option<std::path::PathBuf> {
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Desktop, FOLDERID_Programs, KF_FLAG_DEFAULT};

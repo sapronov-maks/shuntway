@@ -1,7 +1,9 @@
 //! Системный помощник окна в Linux: то, что требует root (временная и постоянная защита, перенаправление DNS,
 //! маршруты сайтов, Xray с правами на сеть), окно делает через него. Пароль администратора — один раз, при установке
-//! помощника: файл `/usr/local/libexec/shuntway-helper` (это `shuntway-cli`) и правило polkit, разрешающее запускать
-//! без пароля **только его**. Дальше окно запускает его само (`pkexec`), он живёт, пока живо окно: окно закрылось
+//! помощника (только с согласия пользователя в окне Shuntway): файл `/usr/local/libexec/shuntway-helper` (это
+//! `shuntway-cli`) и правило polkit, разрешающее **только поставившему его пользователю** запускать **только его** без
+//! пароля. Помощник переставляется, только когда меняется он сам (`PROTO`), а не при каждом обновлении Shuntway.
+//! Дальше окно запускает его само (`pkexec`), он живёт, пока живо окно: окно закрылось
 //! или упало — канал закрыт, помощник выходит, временная защита исчезает.
 //!
 //! Команды узкие, правила помощник строит сам: защита — по её виду, порт DNS — только порт самой Shuntway (своя
@@ -22,6 +24,13 @@ use std::sync::Mutex;
 /// Где стоит помощник (его путь записан в правиле polkit).
 pub const PATH: &str = "/usr/local/libexec/shuntway-helper";
 const POLICY: &str = "/usr/share/polkit-1/actions/org.shuntway.helper.policy";
+/// Без пароля — только поставившему помощник пользователю: правило polkit (новые версии polkit, JavaScript) и
+/// `.pkla` (polkit 0.105 — Ubuntu 22.04, Mint 21, Debian 11).
+const RULES: &str = "/etc/polkit-1/rules.d/49-shuntway.rules";
+const PKLA: &str = "/etc/polkit-1/localauthority/50-local.d/49-shuntway.pkla";
+/// Версия помощника: что он умеет и как поставлен. Меняется — помощник переставляется (с паролем); новая версия
+/// Shuntway с тем же помощником пароль не спрашивает.
+pub const PROTO: u32 = 2;
 /// Xray для перехвата: системная папка (root, 755), версии — как у окна.
 const XRAY_DIR: &str = "/usr/local/lib/shuntway/xray";
 
@@ -36,7 +45,7 @@ const POLICY_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>yes</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">/usr/local/libexec/shuntway-helper</annotate>
   </action>
@@ -61,50 +70,88 @@ fn bundled() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-fn sha256(p: &Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
-    Some(format!("{:x}", Sha256::digest(std::fs::read(p).ok()?)))
+/// Версия поставленного помощника (`shuntway-helper helper-proto`, без прав). Нет его или старый, не знающий этой
+/// команды, — 0.
+fn installed_proto() -> u32 {
+    if !Path::new(PATH).is_file() || !Path::new(POLICY).is_file() {
+        return 0;
+    }
+    Command::new(PATH)
+        .arg("helper-proto")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+        .unwrap_or(0)
 }
 
-/// Стоит ли помощник этой версии (тот же файл, что внутри окна) и правило polkit.
-fn installed(bundled: &Path) -> bool {
-    Path::new(POLICY).is_file() && sha256(Path::new(PATH)).is_some_and(|h| Some(h) == sha256(bundled))
+/// Стоит ли помощник, с которым эта Shuntway умеет работать (запоминается: спрашивать файл при каждом запросе
+/// незачем).
+pub fn ready() -> bool {
+    static READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if READY.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    let ok = installed_proto() >= PROTO;
+    READY.store(ok, std::sync::atomic::Ordering::Relaxed);
+    ok
 }
 
-/// Поставить помощник: один раз (и после обновления Shuntway) — с паролем администратора. Файл копируется во
-/// временную папку (из AppImage root читать не может), root ставит его на место, сверив сумму.
-fn install(bundled: &Path) -> Result<(), String> {
+/// Помощник есть, но старый (Shuntway обновилась и умеет больше) — тогда окно говорит «обновить», а не «установить».
+pub fn outdated() -> bool {
+    Path::new(PATH).is_file() && installed_proto() < PROTO
+}
+
+/// Помощника нет — перехват и защита не включаются. Ставит его только окно, с согласия пользователя (`install`):
+/// фоновые действия (запуск при входе, переключения из консоли) пароль не спрашивают.
+pub fn need_text() -> String {
+    t!(
+        "Interception needs the Shuntway system helper: open Shuntway and press «On» — it asks for the administrator password once",
+        "Для перехвата нужен системный помощник Shuntway: откройте Shuntway и нажмите «Включить» — пароль администратора спросят один раз",
+    )
+    .into()
+}
+
+/// Поставить помощник (окно — после согласия пользователя). Системный запрос пароля показывает короткую команду:
+/// копия помощника во временной папке и `helper-install` — она сама ставит себя, правило polkit и права.
+pub fn install() -> Result<(), String> {
+    let bundled = bundled().ok_or(t!("shuntway-cli is missing next to Shuntway", "рядом с Shuntway нет shuntway-cli"))?;
     let pk = sys::find_tool("pkexec").ok_or(t!("pkexec not found: install polkit", "нет pkexec: установите polkit"))?;
-    let hash = sha256(bundled).ok_or(t!("helper file is unreadable", "файл помощника не читается"))?;
-    let tmp = std::env::temp_dir().join(format!("shuntway-helper-{}", std::process::id()));
-    std::fs::copy(bundled, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let q = sys::sh_quote;
-    let script = format!(
-        "set -e\n\
-         test \"$(sha256sum {src} | cut -d' ' -f1)\" = {hash}\n\
-         install -D -m 755 -o root -g root {src} {PATH}\n\
-         mkdir -p $(dirname {POLICY})\n\
-         cat > {POLICY} <<'SHUNTWAY_EOF'\n{POLICY_XML}SHUNTWAY_EOF\n\
-         chmod 644 {POLICY}\n\
-         rm -f {src}\n",
-        src = q(&tmp.to_string_lossy()),
-        hash = q(&hash),
-    );
-    let out = Command::new(pk).args(["/bin/sh", "-c", &script]).stdin(Stdio::null()).output().map_err(|e| format!("pkexec: {e}"))?;
-    let _ = std::fs::remove_file(&tmp);
+    // Из AppImage root читать не может — копия в своей временной папке (только этому пользователю).
+    let dir = std::env::temp_dir().join(format!("shuntway-setup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let tmp = dir.join("shuntway-helper");
+    let r = std::fs::copy(&bundled, &tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))
+        .and_then(|_| sys::make_executable(&tmp))
+        .and_then(|_| Command::new(pk).arg(&tmp).arg("helper-install").stdin(Stdio::null()).output().map_err(|e| format!("pkexec: {e}")));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = r?;
     match out.status.code() {
-        Some(0) => Ok(()),
+        Some(0) => {
+            *CONN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            Ok(())
+        }
         // 126 — окно пароля закрыли, 127 — не разрешено или нет агента polkit.
-        Some(126) | Some(127) => Err(t!("administrator password was not entered", "пароль администратора не введён").into()),
+        Some(126) | Some(127) => Err(t!(
+            "Password not entered — interception is not turned on. Press «On» again when ready",
+            "Пароль не введён — перехват не включён. Нажмите «Включить» ещё раз, когда будете готовы",
+        )
+        .into()),
         _ => Err(tf!("the helper was not installed: {}", "помощник не установился: {}", String::from_utf8_lossy(&out.stderr).trim())),
     }
 }
 
-/// Запустить помощник (без пароля — правило polkit; нет его или другая версия — сначала поставить, с паролем).
+/// Запустить помощник (без пароля — правило polkit). Не поставлен — ошибка с подсказкой: ставит его только окно.
 fn connect() -> Result<Conn, String> {
-    let bundled = bundled().ok_or(t!("shuntway-cli is missing next to Shuntway", "рядом с Shuntway нет shuntway-cli"))?;
-    if !installed(&bundled) {
-        install(&bundled)?;
+    if !ready() {
+        return Err(need_text());
     }
     let pk = sys::find_tool("pkexec").ok_or(t!("pkexec not found: install polkit", "нет pkexec: установите polkit"))?;
     let mut child = Command::new(pk).args([PATH, "helper"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("pkexec: {e}"))?;
@@ -115,7 +162,11 @@ fn connect() -> Result<Conn, String> {
     if !hello {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(t!("the administrator helper did not start", "помощник администратора не запустился").into());
+        return Err(t!(
+            "the system helper did not start: polkit did not allow it (another user? reinstall: shuntway --remove-helper, then «On»)",
+            "системный помощник не запустился: polkit не разрешил (другой пользователь? переустановить: shuntway --remove-helper, затем «Включить»)",
+        )
+        .into());
     }
     Ok(Conn { child, stdin, out })
 }
@@ -203,6 +254,105 @@ pub fn remove() -> Result<String, String> {
 
 // ── Помощник (root)
 
+/// Пользователь, запустивший pkexec (`PKEXEC_UID` ставит сам pkexec — подделать его нельзя): имя и группа.
+fn pkexec_user() -> Result<(u32, u32, String), String> {
+    let uid: u32 = std::env::var("PKEXEC_UID").ok().and_then(|v| v.parse().ok()).ok_or("PKEXEC_UID")?;
+    // SAFETY: getpwuid — указатель на статическую запись или NULL; поля читаются сразу.
+    unsafe {
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return Err(tf!("unknown user {uid}", "неизвестный пользователь {uid}"));
+        }
+        let name = std::ffi::CStr::from_ptr((*pw).pw_name).to_string_lossy().to_string();
+        Ok((uid, (*pw).pw_gid, name))
+    }
+}
+
+/// Имя пользователя — только из «безопасных» символов: оно попадает в правило polkit.
+fn safe_user(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+/// `shuntway-helper helper-proto`: версия помощника (без прав) — окно решает, переставлять ли его.
+pub fn print_proto() -> std::process::ExitCode {
+    println!("{PROTO}");
+    std::process::ExitCode::SUCCESS
+}
+
+/// `<копия>/shuntway-helper helper-install` (через pkexec, с паролем): поставить себя в `PATH`, описание действия
+/// polkit и правило «без пароля — только этому пользователю». Xray, поставленный раньше, — только ему же.
+pub fn install_self() -> std::process::ExitCode {
+    match install_self_inner() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn install_self_inner() -> Result<(), String> {
+    if !sys::is_root() {
+        return Err(t!("installing the helper needs root (via pkexec)", "установка помощника — только от root (через pkexec)").into());
+    }
+    let (_uid, gid, user) = pkexec_user()?;
+    if !safe_user(&user) {
+        return Err(tf!("unsupported user name: {user}", "неподдерживаемое имя пользователя: {user}"));
+    }
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let write = |path: &str, text: &str, mode: u32| -> Result<(), String> {
+        use std::os::unix::fs::PermissionsExt;
+        let p = Path::new(path);
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        let tmp = p.with_extension("new");
+        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, p).map_err(|e| format!("{}: {e}", p.display()))
+    };
+    // Сам помощник: новая копия рядом и переименование — запущенный старый (если есть) не ломается.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dst = Path::new(PATH);
+        std::fs::create_dir_all(dst.parent().unwrap_or(Path::new("/"))).map_err(|e| e.to_string())?;
+        let tmp = dst.with_extension("new");
+        std::fs::copy(&me, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::os::unix::fs::chown(&tmp, Some(0), Some(0)).map_err(|e| e.to_string())?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    }
+    write(POLICY, POLICY_XML, 0o644)?;
+    write(
+        RULES,
+        &format!(
+            "// Shuntway system helper: no password only for user {user}, in an active local session.\n\
+             polkit.addRule(function(action, subject) {{\n\
+             \x20   if (action.id == \"org.shuntway.helper\" && subject.user == \"{user}\" && subject.active && subject.local) {{\n\
+             \x20       return polkit.Result.YES;\n\
+             \x20   }}\n\
+             }});\n"
+        ),
+        0o644,
+    )?;
+    write(PKLA, &format!("[Shuntway helper]\nIdentity=unix-user:{user}\nAction=org.shuntway.helper\nResultAny=no\nResultInactive=no\nResultActive=yes\n"), 0o644)?;
+    // Xray с правами на сеть — только этому пользователю (и root): папки версий — root:<его группа> 0750.
+    restrict_xray(gid);
+    Ok(())
+}
+
+/// Папки Xray — root:`gid`, 0750: запустить Xray с правами на сеть может только поставивший помощник пользователь.
+fn restrict_xray(gid: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Path::new(XRAY_DIR);
+    let _ = std::fs::set_permissions(dir.parent().unwrap_or(dir), std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let _ = std::os::unix::fs::chown(e.path(), Some(0), Some(gid));
+        let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(0o750));
+    }
+}
+
 /// `shuntway-helper helper`: команды окна по строке, пока канал открыт. Только root (через pkexec).
 pub fn serve() -> std::process::ExitCode {
     if !sys::is_root() {
@@ -284,6 +434,8 @@ fn handle(req: &Value) -> Result<Value, String> {
             Ok(json!({ "ok": true, "path": path }))
         }
         "remove" => {
+            let _ = std::fs::remove_file(RULES);
+            let _ = std::fs::remove_file(PKLA);
             let _ = std::fs::remove_file(POLICY);
             let _ = std::fs::remove_dir_all(Path::new(XRAY_DIR).parent().unwrap_or(Path::new(XRAY_DIR)));
             let _ = std::fs::remove_file(PATH);
@@ -316,10 +468,8 @@ fn install_xray(version: &str) -> Result<PathBuf, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         crate::updater::install_to(&rel, dir)?;
     }
-    use std::os::unix::fs::PermissionsExt;
-    for d in [dir.parent().unwrap_or(dir), dir, &dir.join(version)] {
-        let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o755));
-    }
+    // Только пользователю, запустившему помощник: папки версий — root:<его группа> 0750.
+    restrict_xray(pkexec_user()?.1);
     let setcap = sys::find_tool("setcap").ok_or(t!(
         "setcap not found: install libcap2-bin (Debian, Ubuntu, Mint) or libcap",
         "нет setcap: установите libcap2-bin (Debian, Ubuntu, Mint) или libcap",

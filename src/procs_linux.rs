@@ -95,6 +95,13 @@ fn is_container(comps: &[&str]) -> bool {
     }
 }
 
+/// Общая папка (`/usr/bin`, `/opt`, `~/.local/bin`…): корнем программы её брать нельзя — поймались бы все программы в
+/// ней.
+pub fn shared_folder(path: &str) -> bool {
+    let comps: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    is_container(&comps)
+}
+
 fn is_service_dir(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(lower.as_str(), "bin" | "resources" | "app" | "x64" | "x86" | "x86_64" | "current" | "lib" | "lib64" | "release") || is_version_dir(&lower)
@@ -115,8 +122,23 @@ pub fn is_shared_exe(exe: &str) -> bool {
         name,
         "sh" | "bash" | "dash" | "zsh" | "fish" | "node" | "java" | "perl" | "ruby" | "env" | "sudo" | "pkexec" | "flatpak" | "bwrap" | "xdg-open"
             | "wine" | "wine64" | "wineserver" | "wine-preloader" | "wine64-preloader" | "proton" | "git" | "ssh" | "curl" | "wget"
+            // Команды оболочки: сами в сеть не ходят, программами в списке быть не должны.
+            | "cat" | "sleep" | "tail" | "head" | "less" | "more" | "grep" | "sed" | "awk" | "gawk" | "find" | "xargs" | "timeout"
+            | "tee" | "sort" | "cut" | "tr" | "wc" | "ls" | "ps" | "top" | "htop" | "watch" | "stdbuf" | "nohup" | "setsid"
+            | "cp" | "mv" | "rm" | "ln" | "mkdir" | "chmod" | "chown" | "tar" | "gzip" | "xz" | "zstd" | "date" | "echo" | "true"
+            | "false" | "test" | "readlink" | "dirname" | "basename" | "stat" | "du" | "df" | "uniq" | "diff" | "patch"
     ) || name.starts_with("python")
         || name.starts_with("electron")
+}
+
+/// Файл в системной папке (пакеты дистрибутива): библиотеки и их помощники (`/usr/lib/webkitgtk-6.0/…`,
+/// `/usr/libexec/…`), общие команды (`/usr/bin/…`). Для программы, которая сама там лежит, это её файл; для запущенного
+/// ею — общий: тот же файл запускают и другие программы.
+fn in_system_dir(exe: &str) -> bool {
+    let e = exe.trim();
+    ["/usr/lib/", "/usr/lib32/", "/usr/lib64/", "/usr/libexec/", "/usr/bin/", "/usr/sbin/", "/usr/share/", "/lib/", "/lib32/", "/lib64/", "/bin/", "/sbin/"]
+        .iter()
+        .any(|p| e.starts_with(p))
 }
 
 /// Системные процессы (службы, сам рабочий стол, Shuntway и Xray) — в выборе программ не нужны.
@@ -202,7 +224,10 @@ pub fn group(procs: &[Proc]) -> Vec<Group> {
         acc.group.count += 1;
         if acc.seen.insert(exe.to_string()) {
             let outside = if acc.group.root.is_empty() { exe != acc.group.main_exe } else { !is_inside_root(exe, &acc.group.root) };
-            acc.group.files.push(GroupFile { exe: exe.to_string(), outside_root: outside, shared: is_shared_exe(exe) });
+            // Запущенное программой из системной папки (`/usr/lib/webkitgtk-6.0/WebKitNetworkProcess`) — общее: тот же
+            // файл запускают и другие программы.
+            let shared = is_shared_exe(exe) || (outside && in_system_dir(exe));
+            acc.group.files.push(GroupFile { exe: exe.to_string(), outside_root: outside, shared });
         }
     }
     let mut groups: HashMap<String, Acc> = HashMap::new();
@@ -282,4 +307,26 @@ mod tests {
         let me = std::process::id();
         assert!(snapshot().iter().any(|p| p.pid == me && !p.exe.is_empty()), "свой процесс виден");
     }
+
+    #[test]
+    fn system_helpers_are_shared() {
+        // Telegram из /usr/bin запускает встроенный браузер WebKit из /usr/lib — его файл общий для всех программ на
+        // WebKitGTK: «поймает и другие программы», а не «запущен программой».
+        let p = |pid, ppid, exe: &str| Proc { pid, ppid, exe: exe.into() };
+        let procs = vec![
+            p(10, 1, "/usr/bin/Telegram"),
+            p(11, 10, "/usr/bin/Telegram"),
+            p(12, 11, "/usr/lib/webkitgtk-6.0/WebKitNetworkProcess"),
+            p(13, 11, "/usr/bin/bwrap"),
+            p(30, 1, "/usr/bin/cat"),
+        ];
+        let g = group(&procs);
+        let tg = g.iter().find(|x| x.name == "Telegram").expect("Telegram");
+        assert_eq!((tg.root.as_str(), tg.main_exe.as_str()), ("", "/usr/bin/Telegram"));
+        let wk = tg.files.iter().find(|f| f.exe.ends_with("WebKitNetworkProcess")).expect("webkit");
+        assert!(wk.outside_root && wk.shared, "WebKit из /usr/lib — общий");
+        assert!(!g.iter().any(|x| x.name == "cat"), "cat — не программа");
+        assert!(shared_folder("/usr/bin") && shared_folder("/opt") && !shared_folder("/opt/google/chrome"));
+    }
+
 }

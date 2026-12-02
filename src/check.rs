@@ -255,7 +255,10 @@ pub fn reach(kind: &ProxyKind) -> (Check, Option<String>) {
 /// Умеет ли прокси IPv6: запрос через него к IPv6-адресу Cloudflare (до 3 с). `proxy` — `http://…` или `socks5://…`.
 pub fn ipv6_via(proxy: &str) -> bool {
     let Ok(p) = ureq::Proxy::new(proxy) else { return false };
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).proxy(p).user_agent("curl/8").build();
+    // Ограничение и на каждый шаг (подключение, чтение, запись), и на весь запрос: сервер, принявший соединение и
+    // замолчавший, иначе держал бы проверку бесконечно.
+    let step = Duration::from_secs(3);
+    let agent = ureq::AgentBuilder::new().timeout_connect(step).timeout_read(step).timeout_write(step).timeout(Duration::from_secs(5)).proxy(p).user_agent("curl/8").build();
     let Ok(r) = agent.get("https://[2606:4700:4700::1111]/cdn-cgi/trace").call() else { return false };
     let mut body = String::new();
     let _ = r.into_reader().take(4096).read_to_string(&mut body);

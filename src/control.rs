@@ -28,7 +28,7 @@ fn help_common() -> &'static str {
   status                      state, mode, VPN exit, ports, subscriptions
   on | off                    turn Shuntway on / off
   mode <ports|apps|all-except|all-vpn> [--via <proxy>]
-                              switch mode (with --via: and the VPN exit; turns on)
+                              switch mode; with --via also set the VPN exit and turn on
   vpn <proxy>                 use the proxy as the VPN exit (turns on)
   proxies [<group>]           groups and proxies (what to pass to --via)
   add <link>… [--group <g>]   add proxies (vless://, http://, socks5://…) to a group
@@ -55,7 +55,7 @@ Add --json for machine-readable output.",
   status                      состояние, режим, выход VPN, порты, подписки
   on | off                    включить / выключить Shuntway
   mode <ports|apps|all-except|all-vpn> [--via <прокси>]
-                              сменить режим (с --via — и выход VPN; включает)
+                              сменить режим; с --via — ещё и выход VPN, и включить
   vpn <прокси>                сделать прокси выходом VPN (включает)
   proxies [<группа>]          группы и прокси (что передавать в --via)
   add <ссылка>… [--group <г>] добавить прокси (vless://, http://, socks5://…) в группу
@@ -339,7 +339,7 @@ fn target_label(a: &App, t: &Target) -> String {
                 Some(g) => format!("{}/{l}", g.name),
                 None => l,
             },
-            (None, None) => t!("block (proxy deleted)", "блок (прокси удалён)").into(),
+            (None, None) => t!("no exit: server removed — choose a new one (block until then)", "нет выхода: сервер убран — выберите новый (до тех пор — блок)").into(),
         },
         Target::Port(n) => tf!("like port {n}", "как порт {n}"),
     }
@@ -516,7 +516,10 @@ fn add_proxies(a: &Args) -> Out {
         return Err(t!("no links (see: shuntway-cli help)", "нет ссылок (см. shuntway-cli help)").into());
     }
     let mut x = app();
-    let name = a.opt("group").unwrap_or(t!("Proxies", "Прокси"));
+    // Без --group — в первую свою группу (обычно «Мои VPN»), как «+ Добавить прокси» в окне; своих нет — «Прокси».
+    let first_own = x.s.groups.iter().find(|g| g.sub.is_empty()).map(|g| g.name.clone());
+    let name_owned = a.opt("group").map(str::to_string).or(first_own).unwrap_or_else(|| t!("Proxies", "Прокси").into());
+    let name = name_owned.as_str();
     let gid = match group_by(&x.s, name) {
         Ok(g) => g.id.clone(),
         Err(_) => {

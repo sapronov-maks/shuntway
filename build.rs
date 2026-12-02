@@ -28,7 +28,7 @@ fn gui() {
 /// Linux: тексты окна про Windows — свои (английский, русский): `(было, стало)`. Меняются и в окне, и в переводе.
 /// В Windows-сборку не идут: окно Windows собирается из `ui/app.slint` как есть.
 #[cfg(feature = "gui")]
-const LINUX_TEXT: [(&str, &str); 10] = [
+const LINUX_TEXT: [(&str, &str); 14] = [
     ("\"As in Windows\"", "\"As in system\""),
     ("\"Как в Windows\"", "\"Как в системе\""),
     ("\"Start at Windows sign-in\"", "\"Start at sign-in\""),
@@ -40,9 +40,26 @@ const LINUX_TEXT: [(&str, &str); 10] = [
     // Прямые соединения при сбоях подвисают на 15 с — это про Windows (TCP_MAXRT); в Linux так не бывает.
     (" direct connections sometimes stall for 15 s when the ISP drops them,", ""),
     (" прямые соединения при сбоях провайдера иногда подвисают на 15 с,", ""),
+    // Временная защита в Linux — свои правила nftables: исчезают с Shuntway и после перезагрузки.
+    (
+        "Windows removes it by itself when Shuntway exits or crashes, after a restart or a power failure.",
+        "The system removes it by itself when Shuntway exits or crashes, and after a restart or a power failure.",
+    ),
+    (
+        "Windows снимает её сама, когда Shuntway закрылась или упала, после перезагрузки или сбоя питания.",
+        "Система снимает её сама, когда Shuntway закрылась или упала, после перезагрузки или сбоя питания.",
+    ),
+    (
+        "Both use Windows filters (WFP); the Windows firewall rules are not changed.",
+        "Both are Shuntway's own nftables rules; the system firewall settings are not changed. To remove it without Shuntway: shuntway --unblock.",
+    ),
+    (
+        "Обе защиты сделаны фильтрами Windows (WFP), правила брандмауэра Windows не меняются.",
+        "Обе защиты — отдельные правила nftables Shuntway, настройки брандмауэра системы не меняются. Снять без Shuntway: shuntway --unblock.",
+    ),
 ];
 
-/// Linux: чего в окне нет — «Указать окно» (клик по окну другой программы: в Wayland так нельзя) и «Ярлык с прокси»
+/// Linux: чего в окне нет — «Указать окно» (клик по окну другой программы: в Wayland так нельзя) и «Как пускать»
 /// (ярлыки Windows). `(было, стало)` — только в окне.
 #[cfg(feature = "gui")]
 const LINUX_UI: [(&str, &str); 2] = [
@@ -50,9 +67,10 @@ const LINUX_UI: [(&str, &str); 2] = [
         "                        Rectangle {\n                            height: 28px;\n                            width: pw-row.preferred-width + 20px;",
         "                        if false: Rectangle {\n                            height: 28px;\n                            width: pw-row.preferred-width + 20px;",
     ),
+    // Весь блок «Как пускать» (перехват / ярлык с прокси, описание, «меню Пуск») — в Linux выбора нет.
     (
-        "                                    Segmented {\n                                        items: [@tr(\"Interception\"), @tr(\"Shortcut with proxy\")];",
-        "                                    if false: Segmented {\n                                        items: [@tr(\"Interception\"), @tr(\"Shortcut with proxy\")];",
+        "                            // Как пускать: перехват или ярлык с прокси.\n                            VerticalLayout {",
+        "                            // Как пускать: перехват или ярлык с прокси.\n                            if false: VerticalLayout {",
     ),
 ];
 

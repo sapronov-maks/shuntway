@@ -377,8 +377,6 @@ msgstr "Shuntway бесплатная, без рекламы и телеметр
 msgid "Support…"
 msgstr "Поддержать…"
 
-msgid "Support"
-msgstr "Поддержать"
 
 msgid "While permanent protection is on, only Xray can reach the internet in any mode, even when the app is switched off or closed, and after a restart or a power failure: no internet at all until Shuntway starts or you turn it off here. The local network keeps working."
 msgstr "Пока постоянная защита включена, в интернет выходит только Xray — в любом режиме, и когда приложение выключено или закрыто, и после перезагрузки или сбоя питания: интернета не будет совсем, пока не запустится Shuntway или пока не выключить её здесь. Локальная сеть работает."
@@ -726,17 +724,11 @@ msgstr "Настройки группы…"
 msgid "Group settings"
 msgstr "Настройки группы"
 
-msgid "Auto exit — best server in the group"
-msgstr "Выход «Авто» — лучший сервер группы"
 
-msgid "Shuntway automatically keeps the group's best server and switches if it stops responding"
-msgstr "Shuntway сам держит лучший сервер группы и переключает, если тот перестал отвечать"
 
 msgid "Check servers"
 msgstr "Проверять серверы"
 
-msgid "Don't check"
-msgstr "Не проверять"
 
 msgid "5 min"
 msgstr "5 мин"
@@ -750,8 +742,6 @@ msgstr "30 мин"
 msgid "60 min"
 msgstr "60 мин"
 
-msgid "The whole group at once, and only while \"Auto\" is selected somewhere. \"Don't check\" uses the last check, nothing in the background."
-msgstr "Вся группа целиком и только пока «Авто» где-то выбран. «Не проверять» — выбор по последней проверке, в фоне ничего."
 
 msgid "Method"
 msgstr "Способ"
@@ -768,8 +758,6 @@ msgstr "запрос через каждый сервер: видно, что п
 msgid "connects to the server only: faster and almost no traffic, but won't notice if the server is up while the proxy isn't working"
 msgstr "только подключение к серверу: быстрее и почти без трафика, но не заметит, если сервер жив, а прокси на нём не работает"
 
-msgid "Nothing is checked in the background"
-msgstr "В фоне ничего не проверяется"
 
 msgid "{} servers: ~{} s per check, ~{} KB"
 msgstr "{} серверов: ~{} с за проверку, ~{} КБ"
@@ -807,14 +795,8 @@ msgstr "Удалить порт {}"
 msgid "When to switch"
 msgstr "Переключать"
 
-msgid "Auto exit in all sections:"
-msgstr "Выход «Авто» во всех разделах:"
 
-msgid "Auto exit in all sections"
-msgstr "Выход «Авто» во всех разделах"
 
-msgid "Auto exit"
-msgstr "Выход «Авто»"
 
 msgid "Shuntway automatically keeps the section's best server by checking the group, and switches if it stops responding"
 msgstr "Shuntway сам держит лучший сервер раздела, проверяя группу, и переключает, если тот перестал отвечать"
@@ -887,3 +869,48 @@ msgstr "Ярлык «<имя> Shuntway» на рабочем столе запу
 
 msgid "Electron/Chromium apps also get proxy flags on the command line. Regular apps must not get them. Does not work for games, Steam, Battle.net, voice and Microsoft Store apps — use interception for them."
 msgstr "Программам на Electron/Chromium передаются ещё и флаги прокси в командной строке, обычным — нельзя. Не подходит для игр, Steam, Battle.net, голоса и программ из Microsoft Store — для них перехват."
+
+msgid "Local port"
+msgstr "Локальный порт"
+
+msgid "No exit"
+msgstr "Нет выхода"
+
+msgid "Support"
+msgstr "Поддержать"
+
+
+
+
+
+
+
+msgid "Don't check"
+msgstr "Не проверять"
+
+msgid "Shuntway automatically keeps the group's best server and switches if it stops responding"
+msgstr "Shuntway сам держит лучший сервер группы и переключает, если тот перестал отвечать"
+
+msgid "Auto exit in all sections"
+msgstr "Выход «Авто» во всех разделах"
+
+msgid "Auto exit in all sections:"
+msgstr "Выход «Авто» во всех разделах:"
+
+msgid "Auto exit — best server in the group"
+msgstr "Выход «Авто» — лучший сервер группы"
+
+msgid "Auto exit"
+msgstr "Выход «Авто»"
+
+msgid "Nothing is checked in the background"
+msgstr "В фоне ничего не проверяется"
+
+msgid "The whole group at once, and only while \"Auto\" is selected somewhere. \"Don't check\" uses the last check, nothing in the background."
+msgstr "Вся группа целиком и только пока «Авто» где-то выбран. «Не проверять» — выбор по последней проверке, в фоне ничего."
+
+msgid "Copy selected"
+msgstr "Копировать выделенное"
+
+msgid "Copy value"
+msgstr "Копировать значение"

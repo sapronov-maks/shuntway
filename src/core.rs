@@ -111,7 +111,7 @@ impl Core {
                 .stderr(Stdio::piped())
                 .creation_flags(CREATE_NO_WINDOW),
         )
-        .map_err(|e| tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"))?;
+        .map_err(|e| tf!("failed to start Xray: {e}", "не запустился Xray: {e}"))?;
         let job = Job::new().and_then(|j| j.assign(&child).map(|_| j));
         if let Err(e) = &job {
             self.log.push(tf!("Job Object: {e} — Xray may outlive the app", "Job Object: {e} — Xray может пережить приложение"));
@@ -291,7 +291,10 @@ fn read_output(stream: Box<dyn std::io::Read + Send>, log: Log, tail: Arc<Mutex<
                 || line.starts_with("Xray ")
                 || line.starts_with("A unified platform")
                 || line.contains("infra/conf/serial: Reading config")
-                || (line.contains("core: Xray") && line.ends_with("started"));
+                || (line.contains("core: Xray") && line.ends_with("started"))
+                // Linux: правило «сама Shuntway — напрямую» ищет процесс соединения; чужие процессы (root, другие
+                // пользователи) Xray не видит — это не ошибка, а шум на каждое соединение.
+                || line.contains("Unables to find local process name");
             if !banner {
                 let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
                 if t.len() >= 3 {
@@ -339,7 +342,7 @@ fn run(exe: &Path, args: &[&str], file: Option<&Path>) -> Result<(bool, String),
     if let Some(f) = file {
         c.arg(f);
     }
-    let out = c.output().map_err(|e| format!("xray.exe: {e}"))?;
+    let out = c.output().map_err(|e| format!("Xray: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
     Ok((out.status.success(), text))
 }
@@ -393,7 +396,7 @@ pub fn check_via_temp_xray(exe: &Path, kind: &crate::model::ProxyKind) -> (crate
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&cfg);
-            return fail(tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"));
+            return fail(tf!("failed to start Xray: {e}", "не запустился Xray: {e}"));
         }
     };
     let _job = Job::new().and_then(|j| j.assign(&child).map(|_| j));
@@ -494,11 +497,18 @@ where
     let mut all: Vec<(String, How)> = plain.into_iter().map(|(id, k)| (id, How::Direct(Box::new(k)))).collect();
     all.extend(jobs.into_iter().map(|(id, p)| (id, How::Port(p))));
     // IPv6 у сервера (`ipv6`) — параллельно с основной проверкой, через тот же путь.
+    // Ответ про IPv6 ждём не дольше 6 с после основной проверки: опоздал — «неизвестно», проверка не висит.
     let with_v6 = move |url: Option<String>, main: &dyn Fn() -> (Check, Option<String>)| {
-        let probe = url.filter(|_| ipv6).map(|u| std::thread::spawn(move || check::ipv6_via(&u)));
+        let probe = url.filter(|_| ipv6).map(|u| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(check::ipv6_via(&u));
+            });
+            rx
+        });
         let (mut c, e) = main();
-        if let Some(h) = probe {
-            c.ipv6 = h.join().ok();
+        if let Some(rx) = probe {
+            c.ipv6 = rx.recv_timeout(std::time::Duration::from_secs(6)).ok();
         }
         (c, e)
     };
@@ -566,7 +576,7 @@ fn start_check_xray(exe: Option<&Path>, items: &[(String, crate::model::ProxyKin
         Ok(c) => c,
         Err(e) => {
             let _ = std::fs::remove_file(&cfg);
-            return Err(tf!("failed to start xray.exe: {e}", "не запустился xray.exe: {e}"));
+            return Err(tf!("failed to start Xray: {e}", "не запустился Xray: {e}"));
         }
     };
     let job = Job::new().and_then(|j| j.assign(&c).map(|_| j)).ok();

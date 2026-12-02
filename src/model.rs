@@ -62,10 +62,10 @@ pub enum Target {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OnStart {
-    /// Включаться сразу.
+    /// Включаться сразу (по умолчанию: запуск при входе в систему — чтобы VPN был сразу).
+    #[default]
     Enable,
     /// Ждать клика.
-    #[default]
     Wait,
 }
 
@@ -148,6 +148,9 @@ pub struct View {
     pub folds: std::collections::BTreeMap<String, bool>,
     /// Ширина списка групп, пикселей; 0 — по умолчанию.
     pub sidebar: u32,
+    /// Ширины колонок таблиц, заданные мышью: «ports.addr» → пикселей.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cols: std::collections::BTreeMap<String, u32>,
 }
 
 impl View {
@@ -244,7 +247,15 @@ pub struct Proxy {
 impl Proxy {
     /// Подпись в окне: своё название или адрес сервера.
     pub fn label(&self) -> String {
-        if self.name.is_empty() { self.kind.endpoint() } else { self.name.clone() }
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        // Провайдер даёт один сервер в двух видах — с фрагментацией TLS (обход блокировок) и без: адрес один, а
+        // строки должны различаться.
+        match &self.kind {
+            ProxyKind::Xray(x) if x.fragmented() => tf!("{} · fragment", "{} · фрагментация", self.kind.endpoint()),
+            _ => self.kind.endpoint(),
+        }
     }
 }
 
@@ -341,6 +352,13 @@ pub struct XrayOutbound {
 }
 
 impl XrayOutbound {
+    /// Фрагментация TLS-приветствия (`finalmask` / `fragment` в настройках потока) — вариант того же сервера для обхода
+    /// блокировок.
+    pub fn fragmented(&self) -> bool {
+        let st = &self.outbound["streamSettings"];
+        st["finalmask"].to_string().contains("\"fragment\"") || st["sockopt"]["fragment"].is_object()
+    }
+
     /// Из выхода в конфиге провайдера: тег и ссылки на другие его выходы (цепочки) убираются — у нас их нет.
     pub fn from_provider(o: &Value) -> Option<Self> {
         let mut o = o.clone();
@@ -589,9 +607,18 @@ impl Settings {
     }
 
     /// Чтение файла настроек: новый формат или перенос старого.
-    pub fn from_json(v: Value) -> Result<Settings, String> {
+    pub fn from_json(mut v: Value) -> Result<Settings, String> {
         if v.get("exits").is_some() && v.get("groups").is_none() {
             return Ok(legacy::convert(v));
+        }
+        // Копия с другого устройства (телефон: свой режим `selected`, программы `apps` — пакеты Android): чего здесь
+        // нет — пропускается, режим — по умолчанию; группы, подписки и прокси те же.
+        if let Some(m) = v.get("mode").and_then(Value::as_str) {
+            if serde_json::from_value::<Mode>(Value::String(m.to_string())).is_err() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("mode");
+                }
+            }
         }
         let mut s: Settings = serde_json::from_value(v).map_err(|e| e.to_string())?;
         if s.api_port == 0 {

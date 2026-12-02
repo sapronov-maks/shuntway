@@ -54,8 +54,8 @@ Settings → General.
 - **Updates**: on first start Shuntway downloads the latest Xray by itself. Once a day it checks GitHub for new
   versions of Xray and of Shuntway itself and only tells you: a dot on Settings and a note in the tray tooltip.
   Nothing is installed until you click **Check for updates**, which installs everything new at once: Xray is
-  checked against your settings first, and Shuntway replaces its exe and restarts. Every download is verified by
-  its SHA-256 checksum. The previous Xray version is kept for rollback, and only two versions are kept.
+  checked against your settings first, and Shuntway replaces its exe (on Linux — its AppImage) and restarts. Every
+  download is verified by its SHA-256 checksum. The previous Xray version is kept for rollback, and only two versions are kept.
 - **Quiet**: apart from that daily check, nothing runs in the background.
 - Windows settings are left as they are: proxy, WinHTTP, adapter DNS, firewall rules. Temporary protection and
   site routes into the interception adapter exist only while Shuntway runs.
@@ -69,11 +69,13 @@ Screenshots use example addresses (203.0.113.x, 198.51.100.x).
 ## Install
 
 1. Download `shuntway.exe` from the [latest release](https://github.com/sapronov-maks/shuntway/releases/latest).
-2. Put it in a folder of your own, for example `C:\Users\<you>\Apps\Shuntway`. Don't move it later: autostart
-   remembers the path.
-3. Run it and allow administrator rights (modes that intercept apps need them). The file is not code-signed, so
+2. Run it and allow administrator rights (modes that intercept apps need them). The file is not code-signed, so
    SmartScreen may warn you: click "More info" → "Run anyway".
-4. On first start Shuntway downloads Xray from its GitHub releases. If that fails (no internet), use
+3. On first start Shuntway installs itself to `C:\Program Files\Shuntway` (only administrators can change files
+   there, so a program without rights cannot replace Shuntway or its Xray), puts **Shuntway** shortcuts on the
+   desktop and in the Start menu, and offers to delete the downloaded file. Running the downloaded file again
+   just opens the installed copy. `shuntway.exe --portable` runs it from where it is, without installing.
+4. Shuntway downloads Xray from its GitHub releases. If that fails (no internet), use
    **Settings → General → Check for updates** later.
 5. **Exits** → a group → **+ Add proxy**: proxy links, one per line (`#Name` at the end of a link sets its
    name), or the **Manually** tab.
@@ -82,7 +84,7 @@ Screenshots use example addresses (203.0.113.x, 198.51.100.x).
 8. Turn it on with the **On / Off** switch at the top right.
 
 Settings are stored in `%APPDATA%\Shuntway\settings.json`. Proxy passwords are kept there in plain text.
-Xray and working files are stored in `%LOCALAPPDATA%\Shuntway\`. A settings backup (**Save to file…**) also has
+Xray is stored next to Shuntway (`C:\Program Files\Shuntway\core`), working files in `%LOCALAPPDATA%\Shuntway\`. A settings backup (**Save to file…**) also has
 passwords in plain text, so keep it private.
 
 If permanent protection has cut off your internet, open the window (the tray icon, or run `shuntway.exe` again) and
@@ -94,13 +96,15 @@ turn off **Settings → General → Leak protection → Permanent protection**. 
 1. Download `shuntway-x86_64.AppImage` from the release, make it executable (`chmod +x`) and run it. It works on
    Ubuntu 22.04+, Debian 12+, Mint 21+, Fedora, Manjaro and others; GNOME, KDE, Cinnamon, XFCE, MATE.
 2. Ports and everything else work without administrator rights. The first time you turn on a mode with interception
-   or leak protection, the system asks for the administrator password once: Shuntway installs its small system
-   helper (`/usr/local/libexec/shuntway-helper` and a polkit rule for it alone). After that it never asks again,
-   also after a reboot; after a Shuntway update it asks once more. The helper only does Shuntway's own things: its
-   leak protection, its DNS redirection, routes into its adapter, and installing the official Xray release (checked
-   by checksum) into a system folder for interception. `shuntway-x86_64.AppImage --remove-helper` removes it.
+   or leak protection, Shuntway explains why it needs administrator rights and, if you agree, the system asks for the
+   administrator password once: Shuntway installs its small system helper (`/usr/local/libexec/shuntway-helper` and
+   a polkit rule that lets only your user run only it without a password). After that it never asks again — also
+   after a reboot and after Shuntway updates (only if the helper itself changes). If you cancel, nothing is asked
+   again until you press **On** yourself. The helper only does Shuntway's own things: its leak protection, its DNS
+   redirection, routes into its adapter, and installing the official Xray release (checked by checksum) into a
+   system folder that only you can run it from. `shuntway-x86_64.AppImage --remove-helper` removes it.
 3. Tray: KDE, Cinnamon, XFCE, MATE have it; in GNOME it needs the AppIndicator extension (Ubuntu has it). Without
-   a tray, closing the window minimizes it.
+   a tray, closing the window asks whether to quit (minimize the window to keep Shuntway running).
 
 Settings are in `~/.config/shuntway`, Xray in `~/.local/share/shuntway`. Interception, protection and DNS work as on
 the Linux server (below). `--unblock` removes permanent protection if the window does not open.

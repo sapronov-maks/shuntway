@@ -177,8 +177,13 @@ fn scheduler() {
         for id in subs {
             std::thread::spawn(move || update_subscription(&id, false));
         }
-        for (gid, light) in autos {
-            std::thread::spawn(move || check_group(&gid, light, false));
+        // По очереди, одним потоком: у групп одной подписки серверы общие — следующая берёт готовые результаты.
+        if !autos.is_empty() {
+            std::thread::spawn(move || {
+                for (gid, light) in autos {
+                    check_group(&gid, light, false);
+                }
+            });
         }
         let update_at = last_update + DAY;
         if update_at <= now && !UPDATING.swap(true, Ordering::SeqCst) {
@@ -220,14 +225,45 @@ pub fn check_group(gid: &str, light: bool, manual: bool) -> Option<String> {
     note(Note::Changed);
     let done = Arc::new(AtomicUsize::new(0));
     let ok = Arc::new(AtomicUsize::new(0));
-    let (done_c, ok_c) = (done.clone(), ok.clone());
-    core::check_group(exe.as_deref(), items, light, v6, move |id, c, e| {
-        done_c.fetch_add(1, Ordering::Relaxed);
-        if c.ok {
-            ok_c.fetch_add(1, Ordering::Relaxed);
+    // Одинаковые серверы (в подписках их много: «Авто — выбор» и разделы стран, повторы внутри раздела) —
+    // проверяются один раз, результат — всем копиям; проверенный недавно в другой группе — берётся готовым.
+    let now = now_secs();
+    let mut copies: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut unique: Vec<(String, ProxyKind)> = Vec::new();
+    let mut key_of: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut distinct: HashSet<String> = HashSet::new();
+    for (id, kind) in items {
+        let key = serde_json::to_string(&kind).unwrap_or_else(|_| id.clone());
+        distinct.insert(key.clone());
+        if let Some((c, e)) = recent_check(&key, now, light, v6) {
+            done.fetch_add(1, Ordering::Relaxed);
+            if c.ok {
+                ok.fetch_add(1, Ordering::Relaxed);
+            }
+            app().set_check(&id, c, e);
+            busy_mut().checking.remove(&id);
+            continue;
         }
-        app().set_check(&id, c, e);
-        busy_mut().checking.remove(&id);
+        let list = copies.entry(key.clone()).or_default();
+        if list.is_empty() {
+            key_of.insert(id.clone(), key);
+            unique.push((id.clone(), kind));
+        }
+        list.push(id);
+    }
+    let checked = distinct.len();
+    let (done_c, ok_c) = (done.clone(), ok.clone());
+    core::check_group(exe.as_deref(), unique, light, v6, move |id, c, e| {
+        let key = key_of.get(&id).cloned().unwrap_or_default();
+        remember_check(&key, &c, &e, light);
+        for copy in copies.get(&key).cloned().unwrap_or_else(|| vec![id.clone()]) {
+            done_c.fetch_add(1, Ordering::Relaxed);
+            if c.ok {
+                ok_c.fetch_add(1, Ordering::Relaxed);
+            }
+            app().set_check(&copy, c.clone(), e.clone());
+            busy_mut().checking.remove(&copy);
+        }
         note(Note::Progress);
     });
     let switched = if is_auto {
@@ -252,12 +288,36 @@ pub fn check_group(gid: &str, light: bool, manual: bool) -> Option<String> {
     note(Note::Changed);
     wake();
     let (done, ok) = (done.load(Ordering::Relaxed), ok.load(Ordering::Relaxed));
-    let mut msg = tf!("Checked {done}, responding: {ok}", "Проверено {done}, отвечают {ok}");
+    let mut msg = if checked < done {
+        tf!("Checked {done} (different servers: {checked}), responding: {ok}", "Проверено {done} (разных серверов: {checked}), отвечают {ok}")
+    } else {
+        tf!("Checked {done}, responding: {ok}", "Проверено {done}, отвечают {ok}")
+    };
     if let Some(s) = switched {
         msg.push_str(" · ");
         msg.push_str(&s);
     }
     Some(msg)
+}
+
+/// Недавние проверки по серверу (ключ — его настройки целиком): та же проверка в другой группе в течение 2 минут
+/// берёт готовый результат. Лёгкая (только подключение) не заменяет полную; без IPv6 — не заменяет проверку с ним.
+/// Запись: когда (unix-время), лёгкая ли, результат, ошибка.
+type Recent = (u64, bool, Check, Option<String>);
+static RECENT: LazyLock<Mutex<std::collections::HashMap<String, Recent>>> = LazyLock::new(Default::default);
+const RECENT_SECS: u64 = 120;
+
+fn recent_check(key: &str, now: u64, light: bool, v6: bool) -> Option<(Check, Option<String>)> {
+    let r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let (at, was_light, c, e) = r.get(key)?;
+    (now.saturating_sub(*at) <= RECENT_SECS && (light || !*was_light) && (!v6 || c.ipv6.is_some())).then(|| (c.clone(), e.clone()))
+}
+
+fn remember_check(key: &str, c: &Check, e: &Option<String>, light: bool) {
+    let now = now_secs();
+    let mut r = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    r.retain(|_, (at, ..)| now.saturating_sub(*at) <= RECENT_SECS);
+    r.insert(key.to_string(), (now, light, c.clone(), e.clone()));
 }
 
 /// «Авто» выбран, а группу ещё ни разу не проверяли — выбирать не из чего: проверить сразу (в фоне).
@@ -295,10 +355,16 @@ pub fn check_proxy(id: &str) -> Option<String> {
     // VLESS и HTTPS-прокси напрямую не проверить — только через порт.
     let vless = matches!(&kind, ProxyKind::Vless(_) | ProxyKind::Xray(_) | ProxyKind::Http(ProxyServer { tls: true, .. }));
     // Проверка по кнопке — заодно IPv6 у сервера, параллельно (как у проверки группы).
-    let probe = kind.url().filter(|_| !vless).map(|u| std::thread::spawn(move || check::ipv6_via(&u)));
+    let probe = kind.url().filter(|_| !vless).map(|u| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(check::ipv6_via(&u));
+        });
+        rx
+    });
     let (mut c, e) = check::proxy(&kind);
-    if let Some(h) = probe {
-        c.ipv6 = h.join().ok();
+    if let Some(rx) = probe {
+        c.ipv6 = rx.recv_timeout(Duration::from_secs(6)).ok();
     }
     let direct_ok = c.ok;
     if !vless {
@@ -401,11 +467,12 @@ fn fetch_latest() -> (Option<updater::Release>, Vec<String>) {
             None
         }
     };
-    // Самообновление — у Windows-версии; Linux-сервер обновляют вручную.
-    #[cfg(windows)]
-    match selfupdate::latest() {
-        Ok(r) => *SELF_LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(r),
-        Err(e) => errors.push(tf!("Shuntway: {e}", "Shuntway: {e}")),
+    // Самообновление — у Windows-версии и у окна Linux из AppImage; Linux-сервер (`shuntway-cli`) обновляют вручную.
+    if selfupdate::supported() {
+        match selfupdate::latest() {
+            Ok(r) => *SELF_LATEST.lock().unwrap_or_else(|e| e.into_inner()) = r,
+            Err(e) => errors.push(tf!("Shuntway: {e}", "Shuntway: {e}")),
+        }
     }
     let mut a = app();
     for e in &errors {

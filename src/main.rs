@@ -44,6 +44,12 @@ fn open_in_browser(url: &str) {
 /// `current_exe` может отдавать уже другое имя.
 static EXE: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+#[cfg(windows)]
+thread_local! {
+    /// Установка в Program Files не удалась — причина для журнала (журнал появляется позже).
+    static INSTALL_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 fn offscreen() -> bool {
     *OFFSCREEN.get().unwrap_or(&false)
 }
@@ -74,6 +80,15 @@ enum Ctx {
     GroupSettings(String),
     Import(std::path::PathBuf),
     FirewallOn,
+    /// Linux: согласие поставить системный помощник; что делать после — `HELPER_THEN`.
+    #[cfg(target_os = "linux")]
+    Helper,
+    /// Linux без трея (GNOME без расширения): закрытие окна — выход, с вопросом.
+    #[cfg(target_os = "linux")]
+    Quit,
+    /// Windows: Shuntway установлена в Program Files — удалить исходный (скачанный) файл.
+    #[cfg(windows)]
+    DeleteSource(std::path::PathBuf),
 }
 
 /// Состояние окна выбора программы.
@@ -295,7 +310,7 @@ fn target_label(a: &App, t: &Target) -> (String, String) {
         Target::Direct => (t!("Direct", "Напрямую").into(), String::new()),
         Target::Proxy(id) => match a.proxy_label(id) {
             Some(l) => (l, a.s.group_of(id).or_else(|| a.s.auto_group(id)).map(|g| g.name.clone()).unwrap_or_default()),
-            None => (t!("Block", "Блок").into(), t!("proxy deleted", "прокси удалён").into()),
+            None => (t!("No exit", "Нет выхода").into(), t!("server removed — choose a new exit (blocked until then)", "сервер убран — выберите новый выход (до тех пор — блок)").into()),
         },
         Target::Port(n) => {
             let hint = a.s.port(*n).map(|p| {
@@ -351,6 +366,12 @@ fn targets(a: &App, ports: bool, direct: bool, search: &str) -> Vec<TargetRow> {
         rows
     };
     let mut v = Vec::new();
+    // «Напрямую» — первым, отдельно: под заголовком «Как порт» он выглядел бы одним из портов.
+    let direct_lbl = t!("Direct", "Напрямую");
+    let direct_hint = t!("bypass VPN", "мимо VPN");
+    if direct && hit(direct_lbl, direct_hint) {
+        v.push(row(2, 0, "direct".into(), direct_lbl.into(), direct_hint.into()));
+    }
     if ports && !a.s.ports.is_empty() {
         let mut rows = Vec::new();
         for p in &a.s.ports {
@@ -365,11 +386,6 @@ fn targets(a: &App, ports: bool, direct: bool, search: &str) -> Vec<TargetRow> {
             v.push(row(0, 0, String::new(), t!("LIKE PORT", "КАК ПОРТ").into(), String::new()));
             v.extend(rows);
         }
-    }
-    let direct_lbl = t!("Direct", "Напрямую");
-    let direct_hint = t!("bypass VPN", "мимо VPN");
-    if direct && hit(direct_lbl, direct_hint) {
-        v.push(row(2, 0, "direct".into(), direct_lbl.into(), direct_hint.into()));
     }
     for g in a.s.groups.iter().filter(|g| g.sub.is_empty()) {
         let rows = group_rows(g, 0);
@@ -605,18 +621,7 @@ fn compute_switch(w: &AppWindow, a: &App, pending_mode: Option<Mode>) -> (Option
     }
     let mode_change = pending_mode.filter(|&m| m != a.s.mode);
     let eff_mode = pending_mode.unwrap_or(a.s.mode);
-    let vpn_change = if eff_mode.uses_vpn() {
-        let sel = w.get_selected_proxy();
-        let sel = sel.as_str();
-        let live = !sel.is_empty() && (a.s.proxy(sel).is_some_and(|p| !p.gone) || a.s.auto_group(sel).is_some());
-        if live && a.s.vpn.as_deref() != Some(sel) {
-            Some(sel.to_string())
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let vpn_change = if eff_mode.uses_vpn() { selected_exit(w, a) } else { None };
     (mode_change, vpn_change)
 }
 
@@ -846,7 +851,7 @@ fn auto_proxy_row(a: &App, g: &Group, auto_id: &str, addr: &str, used_by: String
         ping: ss(pick_ping),
         ping_hint: ss(t!("Shuntway picks by checks", "Shuntway выбирает по проверкам")),
         state: 0,
-        port: ss(port.map(|x| x.port.to_string()).unwrap_or_default()),
+        port: ss(port.map(|x| format!("{}:{}", x.listen, x.port)).unwrap_or_default()),
         port_state: ps,
         port_hint: ss(ph),
         active: vpn_live && a.s.vpn.as_deref() == Some(auto_id),
@@ -898,7 +903,7 @@ fn server_proxy_row(
             String::new()
         }),
         state: st,
-        port: ss(port.map(|x| x.port.to_string()).unwrap_or_default()),
+        port: ss(port.map(|x| format!("{}:{}", x.listen, x.port)).unwrap_or_default()),
         port_state: ps,
         port_hint: ss(ph),
         active: vpn_live && a.s.vpn.as_deref() == Some(p.id.as_str()),
@@ -921,6 +926,7 @@ fn fill(w: &AppWindow, a: &App) {
     update_switch_ui(w, a);
     let sw = if a.s.view.sidebar == 0 { 280.0 } else { (a.s.view.sidebar as f32).clamp(220.0, 420.0) };
     w.set_sidebar_width(sw);
+    apply_col_widths(w, &a.s.view);
 
     // Выходы
     let groups: Vec<GroupRow> = a.s.groups.iter().map(|g| GroupRow { id: ss(&g.id), name: ss(&g.name), count: g.proxies.len() as i32, sub: !g.sub.is_empty() }).collect();
@@ -1165,18 +1171,23 @@ fn fill(w: &AppWindow, a: &App) {
         .map(|p| {
             let (st, hint) = port_state(a, p);
             let (proxy, group) = target_label(a, &p.target);
-            let exit_ip = match &p.target {
-                Target::Proxy(id) => a
-                    .s
-                    .proxy(id)
-                    .or_else(|| a.s.auto_group(id).and_then(Group::auto_pick))
-                    .and_then(|x| x.check.as_ref())
-                    .filter(|c| c.ok)
-                    .map(|c| c.exit_ip.clone())
-                    .unwrap_or_default(),
-                _ => String::new(),
+            let check = match &p.target {
+                Target::Proxy(id) => a.s.proxy(id).or_else(|| a.s.auto_group(id).and_then(Group::auto_pick)).and_then(|x| x.check.as_ref()).filter(|c| c.ok),
+                _ => None,
             };
-            PortRow { addr: ss(format!("{}:{}", p.listen, p.port)), port: p.port as i32, name: ss(&p.name), proxy: ss(proxy), group: ss(group), exit_ip: ss(exit_ip), state: st, hint: ss(hint) }
+            let exit_ip = check.map(|c| c.exit_ip.clone()).unwrap_or_default();
+            let country_name = check.map(|c| country(&c.country)).unwrap_or_default();
+            PortRow {
+                addr: ss(format!("{}:{}", p.listen, p.port)),
+                port: p.port as i32,
+                name: ss(&p.name),
+                proxy: ss(proxy),
+                group: ss(group),
+                exit_ip: ss(exit_ip),
+                country: ss(country_name),
+                state: st,
+                hint: ss(hint),
+            }
         })
         .collect();
     sync_rows(w.get_ports(), ports, |m| w.set_ports(m));
@@ -1319,17 +1330,22 @@ fn on_menu_event(id: &str) {
             let _ = slint::quit_event_loop();
         }
         _ => {
+            let interception = app().s.mode != Mode::PortsOnly;
             if id == "retry" {
-                act(|a| a.set_enabled(true));
+                with_helper(interception, || act(|a| a.set_enabled(true)));
             } else if id == "toggle" {
+                let turning_on = !app().s.enabled;
                 // Состояние читается уже в фоне: окно и трей не ждут, пока идёт перезапуск Xray.
-                act(|a| {
-                    let on = !a.s.enabled;
-                    a.set_enabled(on)
+                with_helper(turning_on && interception, || {
+                    act(|a| {
+                        let on = !a.s.enabled;
+                        a.set_enabled(on)
+                    })
                 });
             } else if let Some(m) = id.strip_prefix("mode:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| Mode::ALL.get(i).copied()) {
                 UI.with(|u| u.borrow_mut().pending_mode = None);
-                act(move |a| a.set_mode(m));
+                let needs = m != Mode::PortsOnly && app().s.enabled;
+                with_helper(needs, move || act(move |a| a.set_mode(m)));
             }
             // Галочки меню трея переключаются сами — вернуть настоящие после действия.
             TRAY_KEY.with(|k| k.borrow_mut().clear());
@@ -1441,6 +1457,50 @@ fn set_clipboard(text: &str) -> Result<(), String> {
     winsys::set_clipboard(text)
 }
 
+/// Ширины колонок таблиц, заданные пользователем (мышью), — в окно.
+fn apply_col_widths(w: &AppWindow, v: &shuntway::model::View) {
+    let px = |k: &str| v.cols.get(k).map(|&n| n as f32);
+    type Setter = fn(&AppWindow, f32);
+    let set: [(&str, Setter); 13] = [
+        ("exits.addr", AppWindow::set_exit_w_addr),
+        ("exits.used", AppWindow::set_exit_w_used),
+        ("exits.ip", AppWindow::set_exit_col_ip),
+        ("exits.type", AppWindow::set_exit_col_type),
+        ("exits.country", AppWindow::set_exit_col_country),
+        ("exits.ping", AppWindow::set_exit_col_ping),
+        ("exits.port", AppWindow::set_exit_col_port),
+        ("ports.addr", AppWindow::set_port_w_addr),
+        ("ports.name", AppWindow::set_port_w_name),
+        ("ports.proxy", AppWindow::set_port_w_proxy),
+        ("ports.group", AppWindow::set_port_w_group),
+        ("ports.ip", AppWindow::set_port_w_ip),
+        ("ports.country", AppWindow::set_port_w_country),
+    ];
+    for (k, f) in set {
+        if let Some(n) = px(k) {
+            f(w, n);
+        }
+    }
+}
+
+/// Выделение текста в ячейке таблицы: символы ячейки и какие из них выделены (рисует окно, собирает Shuntway).
+#[derive(Default)]
+struct CellSel {
+    chars: Vec<String>,
+    on: Vec<bool>,
+}
+
+thread_local! {
+    static CELL_SEL: RefCell<CellSel> = RefCell::new(CellSel::default());
+}
+
+fn cell_sel_text() -> String {
+    CELL_SEL.with(|s| {
+        let s = s.borrow();
+        s.chars.iter().zip(&s.on).filter(|(_, &on)| on).map(|(c, _)| c.as_str()).collect()
+    })
+}
+
 fn copy(text: String) {
     match set_clipboard(&text) {
         Ok(()) => show_message(tf!("Copied: {}", "Скопировано: {}", mask_password(&text)), false),
@@ -1471,7 +1531,7 @@ fn picker_fill(w: &AppWindow) {
         let q = p.search.trim().to_lowercase();
         let mut rows = Vec::new();
         for (i, g) in p.groups.iter().enumerate() {
-            if !q.is_empty() && !g.name.to_lowercase().contains(&q) && !g.files.iter().any(|f| f.exe.to_lowercase().contains(&q)) {
+            if !picker_matches(g, &q) {
                 continue;
             }
             let open = p.open.contains(&i);
@@ -1497,6 +1557,11 @@ fn picker_fill(w: &AppWindow) {
         let caught: Vec<CaughtRow> = p.caught.iter().map(|(path, hint, shared, added)| CaughtRow { path: ss(path), hint: ss(hint), shared: *shared, added: *added }).collect();
         w.set_caught(model(caught));
     });
+}
+
+/// Программа подходит под поиск (`q` — уже в нижнем регистре): по названию или по файлу.
+fn picker_matches(g: &procs::Group, q: &str) -> bool {
+    q.is_empty() || g.name.to_lowercase().contains(q) || g.files.iter().any(|f| f.exe.to_lowercase().contains(q))
 }
 
 #[cfg(windows)]
@@ -1545,6 +1610,10 @@ fn picker_select(i: usize) {
         {
             let chromium = shuntway::launch::looks_chromium(std::path::Path::new(&g.main_exe));
             let _ = slint::invoke_from_event_loop(move || with_win(|w| w.set_prog_chromium(chromium as i32)));
+        }
+        // Своей папки нет (файл в общей, `/usr/bin/Telegram`) — ловится сам файл программы.
+        if g.root.is_empty() {
+            p.caught.push((g.main_exe.clone(), t!("app file", "файл программы").into(), false, true));
         }
         for f in g.files.iter().filter(|f| f.outside_root) {
             let hint = if f.shared { t!("will also match other apps", "поймает и другие программы") } else { t!("launched by app", "запущен программой") };
@@ -2066,10 +2135,55 @@ fn open_text(title: &str, value: &str, c: Ctx) {
     });
 }
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// Что сделать после установки системного помощника (включить, переключить, постоянная защита).
+    static HELPER_THEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+}
+
+/// Действие, которому в Linux нужен системный помощник (`needs`: перехват или защита). Помощник не поставлен —
+/// сначала окно Shuntway с объяснением; «Установить» — один запрос пароля, затем действие. Фоновые действия сюда
+/// не идут: пароль спрашивается только по нажатию пользователя.
+fn with_helper(needs: bool, f: impl FnOnce() + 'static) {
+    #[cfg(target_os = "linux")]
+    if needs && !shuntway::sys::is_root() && !shuntway::helper::ready() {
+        HELPER_THEN.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+        if WIN.with(|w| w.borrow().is_none()) {
+            show_window();
+        }
+        let update = shuntway::helper::outdated();
+        let text = if update {
+            t!(
+                "Shuntway was updated and its system helper must be updated too. The system will ask for the administrator password once.",
+                "Shuntway обновилась, и её системному помощнику тоже нужно обновиться. Система один раз спросит пароль администратора.",
+            )
+        } else {
+            t!(
+                "Interception and leak protection change network settings, which needs administrator rights. Shuntway will install a small system helper that does only this. The system will ask for the administrator password once — after that Shuntway turns on without it. Only you can use the helper; remove it with: shuntway --remove-helper",
+                "Перехват и защита от утечек меняют сетевые настройки — на это нужны права администратора. Shuntway поставит небольшой системный помощник, который делает только это. Система один раз спросит пароль администратора — дальше Shuntway включается без него. Пользоваться помощником можете только вы; убрать: shuntway --remove-helper",
+            )
+        };
+        open_confirm(text.into(), Ctx::Helper);
+        with_win(|w| w.set_confirm_ok_text(ss(if update { t!("Update", "Обновить") } else { t!("Install", "Установить") })));
+        return;
+    }
+    let _ = needs;
+    f();
+}
+
+/// Выделенный в списке выход, если он другой и рабочий, — для «Включить» и «Переключить».
+fn selected_exit(w: &AppWindow, a: &App) -> Option<String> {
+    let sel = w.get_selected_proxy();
+    let sel = sel.as_str();
+    let live = !sel.is_empty() && (a.s.proxy(sel).is_some_and(|p| !p.gone) || a.s.auto_group(sel).is_some());
+    (live && a.s.vpn.as_deref() != Some(sel)).then(|| sel.to_string())
+}
+
 fn open_confirm(text: String, c: Ctx) {
     set_ctx(c);
     with_win(|w| {
         w.set_confirm_text(ss(text));
+        w.set_confirm_ok_text(ss(t!("Confirm", "Подтвердить")));
         w.set_dialog(7);
     });
 }
@@ -2176,7 +2290,22 @@ fn build_window() -> AppWindow {
     w.on_set_dns_bypass_block(|on| act(move |a| a.set_block_dns_bypass(on)));
     w.on_set_enabled(|on| {
         UI.with(|u| u.borrow_mut().pending_mode = None);
-        act(move |a| a.set_enabled(on));
+        if !on {
+            act(|a| a.set_enabled(false));
+            return;
+        }
+        // Выделенный в списке выход — сразу им: иначе включалось бы прежним, а кнопка тут же предлагала «Переключить».
+        let (needs, vpn) = {
+            let a = app();
+            let vpn = if a.s.mode.uses_vpn() { win_get(|w| selected_exit(w, &a)) } else { None };
+            (a.s.mode != Mode::PortsOnly, vpn)
+        };
+        with_helper(needs, move || {
+            act(move |a| match vpn {
+                Some(id) => a.switch(None, Some(id)),
+                None => a.set_enabled(true),
+            })
+        });
     });
     w.on_apply_switch(|| {
         let (mode_opt, vpn_opt) = {
@@ -2189,7 +2318,8 @@ fn build_window() -> AppWindow {
         }
         UI.with(|u| u.borrow_mut().pending_mode = None);
         let vpn_target = vpn_opt.as_ref().map(|id| Target::Proxy(id.clone()));
-        run_bg_after(move |a| a.switch(mode_opt, vpn_opt), false, move || after_target_selected(vpn_target.as_ref()));
+        let needs = mode_opt.unwrap_or_else(|| app().s.mode) != Mode::PortsOnly;
+        with_helper(needs, move || run_bg_after(move |a| a.switch(mode_opt, vpn_opt), false, move || after_target_selected(vpn_target.as_ref())));
     });
     w.on_set_mode(|i| {
         let Some(m) = Mode::ALL.get(i as usize).copied() else { return };
@@ -2251,6 +2381,40 @@ fn build_window() -> AppWindow {
             }
         }
         refresh();
+    });
+    // Выделение текста в ячейке таблицы.
+    w.on_sel_begin(|text| {
+        let chars: Vec<String> = text.chars().map(String::from).collect();
+        CELL_SEL.with(|s| *s.borrow_mut() = CellSel { on: vec![false; chars.len()], chars: chars.clone() });
+        with_win(|w| {
+            w.set_sel_has(false);
+            w.set_sel_chars(model(chars.into_iter().map(ss).collect::<Vec<_>>()));
+        });
+    });
+    w.on_sel_char(|i, on| {
+        let has = CELL_SEL.with(|s| {
+            let mut s = s.borrow_mut();
+            if let Some(x) = s.on.get_mut(i as usize) {
+                *x = on;
+            }
+            s.on.iter().any(|&b| b)
+        });
+        with_win(|w| w.set_sel_has(has));
+    });
+    w.on_sel_copy(|| {
+        let t = cell_sel_text();
+        if !t.is_empty() {
+            copy(t);
+        }
+    });
+    w.on_copy_value(|t| copy(t.to_string()));
+    w.on_col_saved(|key, px| {
+        let mut a = app();
+        let mut v = a.s.view.clone();
+        v.cols.insert(key.to_string(), px.clamp(40, 2000) as u32);
+        if let Err(e) = a.set_view(v) {
+            a.log.push(e);
+        }
     });
     w.on_sidebar_resized(|px| {
         let width = px.clamp(220, 420) as u32;
@@ -2909,7 +3073,44 @@ fn build_window() -> AppWindow {
             engine::wake();
             engine::wake();
         }),
-        Ctx::FirewallOn => act_dialog(|a| a.set_firewall(true)),
+        Ctx::FirewallOn => {
+            close_dialog();
+            with_helper(true, || act(|a| a.set_firewall(true)));
+        }
+        #[cfg(windows)]
+        Ctx::DeleteSource(path) => {
+            close_dialog();
+            match std::fs::remove_file(&path) {
+                Ok(()) => show_message(t!("Source file deleted", "Исходный файл удалён").into(), false),
+                Err(e) => show_message(tf!("{}: {e}", "{}: {e}", path.display()), true),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Ctx::Quit => {
+            close_dialog();
+            let _ = slint::quit_event_loop();
+        }
+        #[cfg(target_os = "linux")]
+        Ctx::Helper => {
+            close_dialog();
+            show_message(t!("Waiting for the administrator password…", "Ждём пароль администратора…").into(), false);
+            std::thread::spawn(move || {
+                let r = shuntway::helper::install();
+                let _ = slint::invoke_from_event_loop(move || match r {
+                    // Отложенное действие хранится в потоке окна — здесь же и выполняется.
+                    Ok(()) => {
+                        show_message(t!("System helper installed", "Системный помощник установлен").into(), false);
+                        if let Some(f) = HELPER_THEN.with(|h| h.borrow_mut().take()) {
+                            f();
+                        }
+                    }
+                    Err(e) => {
+                        HELPER_THEN.with(|h| h.borrow_mut().take());
+                        show_message(e, true);
+                    }
+                });
+            });
+        }
         _ => close_dialog(),
     });
 
@@ -3037,7 +3238,20 @@ fn build_window() -> AppWindow {
     });
     w.on_program_delete(|i| run_bg_after(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into()), false, engine::wake));
     w.on_proc_search_edited(|t| {
-        UI.with(|u| u.borrow_mut().picker.search = t.to_string());
+        UI.with(|u| {
+            let mut u = u.borrow_mut();
+            let p = &mut u.picker;
+            p.search = t.to_string();
+            // Выбранная программа скрыта поиском — выбор снимается: «Добавить» не должен добавить невидимое.
+            let q = p.search.trim().to_lowercase();
+            if p.selected.and_then(|i| p.groups.get(i)).is_some_and(|g| !picker_matches(g, &q)) {
+                p.selected = None;
+                p.name.clear();
+                p.path_segments.clear();
+                p.root_len = 0;
+                p.caught.clear();
+            }
+        });
         with_win(picker_fill);
     });
     w.on_proc_toggle(|i| {
@@ -3057,6 +3271,12 @@ fn build_window() -> AppWindow {
             let p = &mut u.picker;
             let i = i as usize;
             if i + 1 < p.path_segments.len() {
+                // Linux: общая папка (`/usr/bin`) корнем быть не может — в ней все программы системы.
+                #[cfg(target_os = "linux")]
+                if procs::shared_folder(&format!("/{}", p.path_segments[..=i].join("/"))) {
+                    show_message(t!("A shared folder holds many apps — it cannot be the app root", "В общей папке много программ — корнем программы она быть не может").into(), true);
+                    return;
+                }
                 p.root_len = i + 1;
                 picker_set_root(p);
             }
@@ -3271,7 +3491,11 @@ fn build_window() -> AppWindow {
         act(move |a| {
             a.set_autostart(on).map(|_| {
                 if on {
-                    t!("Will start on Windows logon", "Будет запускаться при входе в Windows").into()
+                    #[cfg(windows)]
+                    let text = t!("Will start on Windows logon", "Будет запускаться при входе в Windows");
+                    #[cfg(target_os = "linux")]
+                    let text = t!("Will start at sign-in", "Будет запускаться при входе в систему");
+                    text.into()
                 } else {
                     t!("Autostart disabled", "Автозапуск выключен").into()
                 }
@@ -3354,7 +3578,8 @@ fn build_window() -> AppWindow {
     w.on_log_copy(|| {
         let mut lines = app().log.tail(500);
         lines.reverse();
-        copy(lines.join("\r\n"));
+        // Переводы строк — как в системе: в Windows блокнот иначе склеит строки.
+        copy(lines.join(if cfg!(windows) { "\r\n" } else { "\n" }));
     });
     w.on_log_clear(|| {
         app().log.clear();
@@ -3363,9 +3588,18 @@ fn build_window() -> AppWindow {
 
     w.window().on_close_requested(|| {
         // Linux: у рабочего стола нет трея (GNOME без расширения) — окно некуда спрятать, оно сворачивается.
+        // Значок спрятать некуда — закрыть окно значит выйти: спросить (свернуть — кнопкой окна).
         #[cfg(target_os = "linux")]
         if !tray_available() {
-            with_win(|w| w.window().set_minimized(true));
+            open_confirm(
+                t!(
+                    "This desktop has no tray icon, so closing the window quits Shuntway: interception and protection turn off. To keep Shuntway running, minimize the window instead.",
+                    "На этом рабочем столе нет значка в трее, поэтому закрыть окно — значит выйти из Shuntway: перехват и защита выключатся. Чтобы Shuntway работала дальше, сверните окно.",
+                )
+                .into(),
+                Ctx::Quit,
+            );
+            with_win(|w| w.set_confirm_ok_text(ss(t!("Quit", "Выйти"))));
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         // Закрытое окно уничтожается — в трее остаются только иконка и Xray; «Указать окно» больше не ждёт.
@@ -3615,11 +3849,44 @@ fn main() {
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Версия — для копии, решающей, обновлять ли установленную (`winsys::exe_version`).
+    if args.iter().any(|a| a == "--version") {
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), "{}", selfupdate::VERSION);
+        return;
+    }
     // Ярлык программы: без прав администратора (программа не должна получить права), окно Shuntway не нужно.
     if let Some(i) = args.iter().position(|a| a == "--run") {
         shuntway::i18n::set(App::saved_language());
         shuntway::launch::run(args.get(i + 1).map(String::as_str).unwrap_or(""));
         return;
+    }
+    // Копия не из Program Files (скачанный файл): установленная той же версии или новее — запустить её; иначе — с
+    // правами администратора поставить себя туда (ярлыки на рабочем столе и в «Пуск») и запустить установленную.
+    // Так программу с правами администратора и её Xray не подменить программой без прав (файлы — в Program Files).
+    if let Some(dir) = winsys::install_dir().filter(|_| !winsys::running_installed() && !args.iter().any(|a| a == "--portable")) {
+        let target = dir.join("shuntway.exe");
+        let pass: Vec<&String> = args.iter().filter(|a| a.as_str() != "--elevated").collect();
+        let installed = target.is_file().then(|| winsys::exe_version(&target)).flatten();
+        if installed.as_deref().is_some_and(|v| !shuntway::updater::newer(selfupdate::VERSION, v)) {
+            let _ = std::process::Command::new(&target).args(&pass).spawn();
+            return;
+        }
+        if winsys::is_elevated() {
+            match winsys::install_self(&dir) {
+                Ok(t) => {
+                    let me = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+                    let mut a: Vec<String> = pass.iter().map(|s| s.to_string()).collect();
+                    a.push("--elevated".into());
+                    a.push(format!("--installed-from={me}"));
+                    if std::process::Command::new(&t).args(&a).spawn().is_ok() {
+                        return;
+                    }
+                }
+                // Не вышло (нет места, антивирус) — работаем отсюда, как раньше; причина — в журнале.
+                Err(e) => INSTALL_ERROR.with(|x| *x.borrow_mut() = Some(e)),
+            }
+        }
     }
     if !winsys::is_elevated() && !args.iter().any(|a| a == "--elevated") {
         // Уже запущена — окно показать (или снять защиту) без запроса прав.
@@ -3680,6 +3947,26 @@ fn main() {
 
     if !tray_only {
         show_window();
+    }
+    if let Some(e) = INSTALL_ERROR.with(|x| x.borrow_mut().take()) {
+        app().log.push(tf!("not installed to Program Files: {e}", "не установилась в Program Files: {e}"));
+    }
+    // Только что установлена из скачанного файла: автозапуск — на установленную копию; исходный файл — удалить?
+    if let Some(src) = std::env::args().find_map(|a| a.strip_prefix("--installed-from=").map(std::path::PathBuf::from)) {
+        if app().s.start.autostart {
+            act(|a| a.set_autostart(true).map(|_| String::new()));
+        }
+        let dir = winsys::install_dir().map(|d| d.display().to_string()).unwrap_or_default();
+        app().log.push(tf!("installed to {dir}", "установлена в {dir}"));
+        open_confirm(
+            tf!(
+                "Shuntway is installed to {dir}; shortcuts are on the desktop and in the Start menu. The downloaded file {} is no longer needed — delete it?",
+                "Shuntway установлена в {dir}, ярлыки — на рабочем столе и в меню «Пуск». Скачанный файл {} больше не нужен — удалить его?",
+                src.display()
+            ),
+            Ctx::DeleteSource(src),
+        );
+        with_win(|w| w.set_confirm_ok_text(ss(t!("Delete", "Удалить"))));
     }
     // Служебное: `--shot=путь.bmp [--page=N] [--settings-page=N] [--dialog=N]` — снимок окна для проверки вида.
     if let Some(path) = std::env::args().find_map(|a| a.strip_prefix("--shot=").map(String::from)) {

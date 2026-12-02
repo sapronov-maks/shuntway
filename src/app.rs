@@ -125,7 +125,7 @@ impl App {
         if let Some(v) = updater::installed().first().cloned() {
             self.s.core_version = Some(v);
             self.save()?;
-            return self.exe().ok_or(t!("no xray.exe", "нет xray.exe").into());
+            return self.exe().ok_or(t!("Xray is not downloaded", "Xray не скачан").into());
         }
         Err(t!(
             "Xray is not installed — Settings → General → \"Check for updates\"",
@@ -676,8 +676,15 @@ impl App {
             "Подписка «{title}»: групп {groups}, серверов {}, новых {}, изменилось {}",
             m.servers, m.added, m.changed
         );
+        if m.removed > 0 {
+            msg += &tf!(", removed {}", ", удалено {}", m.removed);
+        }
         if m.gone > 0 {
-            msg += &tf!("; gone but in use: {}", "; пропали, но выбраны в правилах: {}", m.gone);
+            msg += &tf!(
+                "; {} of them were selected in ports, apps, sites or as the VPN exit — they are marked \"No exit\": choose a new one",
+                "; {} из них были выбраны в портах, программах, сайтах или выходе VPN — там теперь «Нет выхода»: выберите новый",
+                m.gone
+            );
         }
         if skipped > 0 {
             msg += &tf!("; not supported: {skipped}", "; не поддерживаются: {skipped}");
@@ -1264,6 +1271,7 @@ impl App {
         give_launch_port(&next, &mut p, None);
         next.programs.push(p.clone());
         self.commit(next)?;
+        self.log.push(tf!("app added: {name}", "программа добавлена: {name}"));
         let lnk = self.sync_shortcuts(None, Some(&p));
         Ok(match lnk {
             Ok(true) => tf!("{name} added, shortcut \"{name} Shuntway\" is on the desktop", "{name} добавлена, ярлык «{name} Shuntway» — на рабочем столе"),
@@ -1280,6 +1288,7 @@ impl App {
         give_launch_port(&next, &mut p, Some(index));
         next.programs[index] = p.clone();
         self.commit(next)?;
+        self.log.push(tf!("app changed: {}", "программа изменена: {}", p.name));
         self.sync_shortcuts(Some(&old), Some(&p)).map(|_| ()).map_err(|e| tf!("saved, but the shortcut was not updated: {e}", "сохранено, но ярлык не обновился: {e}"))
     }
 
@@ -1345,6 +1354,9 @@ impl App {
         let mut next = self.s.clone();
         let old = (index < next.programs.len()).then(|| next.programs.remove(index));
         self.commit(next)?;
+        if let Some(o) = &old {
+            self.log.push(tf!("app deleted: {}", "программа удалена: {}", o.name));
+        }
         let _ = self.sync_shortcuts(old.as_ref(), None);
         Ok(())
     }
@@ -1378,6 +1390,7 @@ impl App {
             None => next.sites.push(site),
         }
         self.commit(next)?;
+        self.log.push(if index.is_some() { tf!("site changed: {main}", "сайт изменён: {main}") } else { tf!("site added: {main}", "сайт добавлен: {main}") });
         Ok(main)
     }
 
@@ -1389,10 +1402,12 @@ impl App {
 
     pub fn remove_site(&mut self, index: usize) -> Result<(), String> {
         let mut next = self.s.clone();
-        if index < next.sites.len() {
-            next.sites.remove(index);
+        let old = (index < next.sites.len()).then(|| next.sites.remove(index));
+        self.commit(next)?;
+        if let Some(o) = old {
+            self.log.push(tf!("site deleted: {}", "сайт удалён: {}", o.domain));
         }
-        self.commit(next)
+        Ok(())
     }
 
     /// Маршруты сайтов в адаптер перехвата под текущее состояние (`Settings::routes_only`): недостающие — поставить,
@@ -1540,7 +1555,7 @@ impl App {
             if on != self.s.firewall {
                 self.s.firewall = on;
                 let state = if on { t!("on", "стоит") } else { t!("off", "снята") };
-                self.log.push(tf!("permanent protection: in Windows it is {state}", "постоянная защита: в Windows она {state}"));
+                self.log.push(tf!("permanent protection is {state} in the system", "постоянная защита в системе: {state}"));
                 let _ = self.save();
             }
         }
@@ -1551,6 +1566,7 @@ impl App {
     pub fn set_autostart(&mut self, on: bool) -> Result<(), String> {
         sys::set_autostart(on)?;
         self.s.start.autostart = on;
+        self.log.push(if on { t!("autostart on", "автозапуск включён") } else { t!("autostart off", "автозапуск выключен") });
         self.save()
     }
 
@@ -1609,7 +1625,9 @@ impl App {
         next.last_update_check = self.s.last_update_check;
         let n = next.proxies().count();
         self.commit(next)?;
-        Ok(tf!("Loaded: groups {}, proxies {n}, ports {}", "Загружено: групп {}, прокси {n}, портов {}", self.s.groups.len(), self.s.ports.len()))
+        let msg = tf!("Loaded: groups {}, proxies {n}, ports {}", "Загружено: групп {}, прокси {n}, портов {}", self.s.groups.len(), self.s.ports.len());
+        self.log.push(tf!("settings copy loaded — {msg}", "загружена копия настроек — {msg}"));
+        Ok(msg)
     }
 }
 

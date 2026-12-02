@@ -38,8 +38,15 @@ pub fn local_dir() -> PathBuf {
     crate::sys::data_dir()
 }
 
-/// Папки версий Xray: core\<версия>\xray.exe.
+/// Папки версий Xray: core\<версия>\xray.exe. Windows: у установленной копии — в папке установки (Program Files:
+/// пишет только администратор), у переносной (запущена не оттуда) — в %LOCALAPPDATA%.
 pub fn core_dir() -> PathBuf {
+    #[cfg(windows)]
+    if crate::sys::running_installed() {
+        if let Some(d) = crate::sys::install_dir() {
+            return d.join("core");
+        }
+    }
     local_dir().join("core")
 }
 

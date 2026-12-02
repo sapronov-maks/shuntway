@@ -64,6 +64,14 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("helper") {
         return shuntway::helper::serve();
     }
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("helper-proto") {
+        return shuntway::helper::print_proto();
+    }
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("helper-install") {
+        return shuntway::helper::install_self();
+    }
     match run(args) {
         Ok((text, data)) => {
             if json_out {
