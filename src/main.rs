@@ -1461,7 +1461,9 @@ fn set_clipboard(text: &str) -> Result<(), String> {
 fn apply_col_widths(w: &AppWindow, v: &shuntway::model::View) {
     let px = |k: &str| v.cols.get(k).map(|&n| n as f32);
     type Setter = fn(&AppWindow, f32);
-    let set: [(&str, Setter); 13] = [
+    let set: [(&str, Setter); 15] = [
+        ("programs.app", AppWindow::set_prog_w_app),
+        ("sites.domain", AppWindow::set_site_w_domain),
         ("exits.addr", AppWindow::set_exit_w_addr),
         ("exits.used", AppWindow::set_exit_w_used),
         ("exits.ip", AppWindow::set_exit_col_ip),

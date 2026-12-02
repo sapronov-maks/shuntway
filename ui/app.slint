@@ -418,6 +418,8 @@ component Cell inherits Rectangle {
     out property <bool> overflows: txt.preferred-width > self.width + 0.5px;
     callback char-selected(int, bool);
     clip: true;
+    preferred-width: txt.preferred-width;
+    min-width: 0px;
     txt := Text {
         width: 100%;
         height: 100%;
@@ -1065,6 +1067,9 @@ export component AppWindow inherits Window {
     in-out property <length> port-w-ip: 110px;
     in-out property <length> port-w-country: 95px;
     callback col-saved(string, int);
+    // «Программы» и «Сайты»: первая колонка тянется мышью, «Через» — остаток.
+    in-out property <length> prog-w-app: 380px;
+    in-out property <length> site-w-domain: 320px;
     private property <int> selected-program: -1;
     private property <int> selected-site: -1;
 
@@ -3010,7 +3015,14 @@ export component AppWindow inherits Window {
                         TableBox {
                             vertical-stretch: 1;
 
+                            // Не влезло — прокрутка вбок (ничего не скрывается).
+                            prog-sv := ScrollView {
+                                content-width: max(self.visible-width, 12px + root.prog-w-app + 12px + 240px + 12px);
+                                content-height: self.visible-height;
+
                             VerticalLayout {
+                                width: prog-sv.content-width;
+                                height: prog-sv.visible-height;
                                 Rectangle {
                                     height: 36px;
                                     background: P.panel-head;
@@ -3022,16 +3034,13 @@ export component AppWindow inherits Window {
                                         spacing: 12px;
 
                                         Rectangle {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
-                                            clip: true;
+                                            width: root.prog-w-app;
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.prog-w-app; least: 160px; done(w) => { root.col-saved("programs.app", w / 1px); } }
                                             Text { width: 100%; height: 100%; text: @tr("App"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
                                         }
                                         Rectangle {
                                             horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
+                                            min-width: 240px;
                                             clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Via"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
                                         }
@@ -3055,8 +3064,17 @@ export component AppWindow inherits Window {
 
                                     for pr[i] in root.programs: cm-prog := ContextMenuArea {
                                         height: 36px;
+                                        property <int> menu-col: -1;
 
                                         Menu {
+                                            if root.sel-table == "programs" && root.sel-row == i && root.sel-has: MenuItem {
+                                                title: @tr("Copy selected");
+                                                activated => { root.sel-copy(); }
+                                            }
+                                            if cm-prog.menu-col >= 0 && pr-ta.cell-text(cm-prog.menu-col) != "": MenuItem {
+                                                title: @tr("Copy value");
+                                                activated => { root.copy-value(pr-ta.cell-text(cm-prog.menu-col)); }
+                                            }
                                             MenuItem {
                                                 title: @tr("Change \"Via\"…");
                                                 activated => { root.program-change(i); }
@@ -3089,15 +3107,67 @@ export component AppWindow inherits Window {
 
                                             Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
 
+                                            // Строка: щелчок — выбрать, двойной — изменить, правый — меню; протянуть по тексту — выделить;
+                                            // обрезанный текст — подсказка с полной строкой.
                                             pr-ta := TouchArea {
+                                                property <bool> dragging;
+                                                function inside-xy(x0: length, y0: length, w: length, h: length, x: length, y: length) -> bool {
+                                                    return x >= x0 && x < x0 + w && y >= y0 && y < y0 + h;
+                                                }
+                                                function cell-at(x: length, y: length) -> int {
+                                                    return self.inside-xy(prn.absolute-position.x, prn.absolute-position.y, prn.width, prn.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 0 : self.inside-xy(prp.absolute-position.x, prp.absolute-position.y, prp.width, prp.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 1 : self.inside-xy(prt.absolute-position.x, prt.absolute-position.y, prt.width, prt.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 2 : self.inside-xy(prh.absolute-position.x, prh.absolute-position.y, prh.width, prh.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 3 : -1;
+                                                }
+                                                function cell-text(c: int) -> string {
+                                                    return c == 0 ? pr.name : c == 1 ? pr.path : c == 2 ? pr.target : c == 3 ? pr.target-hint : "";
+                                                }
+                                                function cell-over(c: int) -> bool {
+                                                    return c == 0 ? prn.overflows : c == 1 ? prp.overflows : c == 2 ? prt.overflows : c == 3 ? prh.overflows : false;
+                                                }
+                                                function update-tip() {
+                                                    if (self.has-hover && !self.pressed && self.cell-at(self.mouse-x, self.mouse-y) >= 0 && self.cell-over(self.cell-at(self.mouse-x, self.mouse-y))) {
+                                                        root.tip-request(self.cell-text(self.cell-at(self.mouse-x, self.mouse-y)), self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                    } else {
+                                                        root.tip-hide();
+                                                    }
+                                                }
                                                 pointer-event(e) => {
+                                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                                        self.dragging = false;
+                                                        root.sel-clear();
+                                                        root.tip-hide();
+                                                    }
+                                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging) {
+                                                        window-keys.focus();
+                                                    }
                                                     if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                                                         root.selected-program = i;
+                                                        cm-prog.menu-col = self.cell-at(self.mouse-x, self.mouse-y);
                                                         cm-prog.show({ x: self.mouse-x, y: self.mouse-y });
                                                     }
                                                 }
-                                                clicked => { root.selected-program = i; }
+                                                moved => {
+                                                    if (self.pressed && !self.dragging && abs(self.mouse-x - self.pressed-x) > 3px && self.cell-at(self.pressed-x, self.pressed-y) >= 0) {
+                                                        self.dragging = true;
+                                                        root.selected-program = i;
+                                                        root.sel-table = "programs";
+                                                        root.sel-row = i;
+                                                        root.sel-col = self.cell-at(self.pressed-x, self.pressed-y);
+                                                        root.sel-x1 = self.pressed-x;
+                                                        root.sel-begin(self.cell-text(self.cell-at(self.pressed-x, self.pressed-y)));
+                                                    }
+                                                    if (self.dragging) {
+                                                        root.sel-x2 = self.mouse-x;
+                                                    }
+                                                }
+                                                clicked => {
+                                                    if (!self.dragging) {
+                                                        root.selected-program = i;
+                                                    }
+                                                }
                                                 double-clicked => { root.program-edit(i); }
+                                                changed mouse-x => { self.update-tip(); }
+                                                changed mouse-y => { self.update-tip(); }
+                                                changed has-hover => { self.update-tip(); }
                                             }
 
                                             HorizontalLayout {
@@ -3106,9 +3176,7 @@ export component AppWindow inherits Window {
                                                 spacing: 12px;
 
                                                 Rectangle {
-                                                    horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    preferred-width: 0px;
+                                                    width: root.prog-w-app;
                                                     clip: true;
 
                                                     HorizontalLayout {
@@ -3137,19 +3205,26 @@ export component AppWindow inherits Window {
                                                             alignment: center;
                                                             spacing: 0px;
 
-                                                            Text {
-                                                                text: pr.name;
-                                                                font-size: 13px;
+                                                            prn := Cell {
+                                                                height: 17px;
                                                                 font-weight: 500;
-                                                                color: P.text;
-                                                                overflow: elide;
+                                                                text: pr.name;
+                                                                selecting: root.sel-table == "programs" && root.sel-row == i && root.sel-col == 0;
+                                                                chars: root.sel-chars;
+                                                                sel-from: pr-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: pr-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
                                                             }
-                                                            Text {
-                                                                text: pr.path;
-                                                                font-family: "Segoe UI";
+                                                            prp := Cell {
+                                                                height: 15px;
                                                                 font-size: 11px;
-                                                                color: P.dim;
-                                                                overflow: elide;
+                                                                text-color: P.dim;
+                                                                text: pr.path;
+                                                                selecting: root.sel-table == "programs" && root.sel-row == i && root.sel-col == 1;
+                                                                chars: root.sel-chars;
+                                                                sel-from: pr-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: pr-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
                                                             }
                                                         }
                                                     }
@@ -3157,37 +3232,42 @@ export component AppWindow inherits Window {
 
                                                 Rectangle {
                                                     horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    preferred-width: 0px;
+                                                    min-width: 240px;
                                                     clip: true;
 
                                                     HorizontalLayout {
                                                         spacing: 8px;
                                                         alignment: start;
 
-                                                        Text {
-                                                            text: pr.target;
-                                                            font-family: "Segoe UI";
-                                                            font-size: pr.target == @tr("Direct") ? 13px : 12.5px;
-                                                            // «Нет выхода» (сервер убран провайдером) — заметно: нужно выбрать новый.
-                                                            color: pr.target == @tr("No exit") ? P.warn-text : P.text;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
+                                                        prt := Cell {
+                                                                font-size: pr.target == @tr("Direct") ? 13px : 12.5px;
+                                                                // «Нет выхода» (сервер убран провайдером) — заметно: нужно выбрать новый.
+                                                                text-color: pr.target == @tr("No exit") ? P.warn-text : P.text;
+                                                                text: pr.target;
+                                                                selecting: root.sel-table == "programs" && root.sel-row == i && root.sel-col == 2;
+                                                                chars: root.sel-chars;
+                                                                sel-from: pr-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: pr-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
 
-                                                        if pr.target-hint != "": Text {
-                                                            text: pr.target-hint;
-                                                            font-size: 12px;
-                                                            color: pr.target == @tr("No exit") ? P.warn-text : P.dim;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
+                                                        prh := Cell {
+                                                                font-size: 12px;
+                                                                text-color: pr.target == @tr("No exit") ? P.warn-text : P.dim;
+                                                                text: pr.target-hint;
+                                                                selecting: root.sel-table == "programs" && root.sel-row == i && root.sel-col == 3;
+                                                                chars: root.sel-chars;
+                                                                sel-from: pr-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: pr-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }
@@ -3278,7 +3358,14 @@ export component AppWindow inherits Window {
                         TableBox {
                             vertical-stretch: 1;
 
+                            // Не влезло — прокрутка вбок (ничего не скрывается).
+                            site-sv := ScrollView {
+                                content-width: max(self.visible-width, 12px + root.site-w-domain + 12px + 240px + 12px);
+                                content-height: self.visible-height;
+
                             VerticalLayout {
+                                width: site-sv.content-width;
+                                height: site-sv.visible-height;
                                 Rectangle {
                                     height: 36px;
                                     background: P.panel-head;
@@ -3290,16 +3377,13 @@ export component AppWindow inherits Window {
                                         spacing: 12px;
 
                                         Rectangle {
-                                            horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
-                                            clip: true;
+                                            width: root.site-w-domain;
+                                            ColGrip { x: parent.width; height: parent.height; col-width <=> root.site-w-domain; least: 160px; done(w) => { root.col-saved("sites.domain", w / 1px); } }
                                             Text { width: 100%; height: 100%; text: @tr("Site"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
                                         }
                                         Rectangle {
                                             horizontal-stretch: 1;
-                                            min-width: 0px;
-                                            preferred-width: 0px;
+                                            min-width: 240px;
                                             clip: true;
                                             Text { width: 100%; height: 100%; text: @tr("Via"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
                                         }
@@ -3322,9 +3406,18 @@ export component AppWindow inherits Window {
                                     vertical-stretch: 1;
 
                                     for s[i] in root.sites: cm-site := ContextMenuArea {
+                                        property <int> menu-col: -1;
                                         height: 36px;
 
                                         Menu {
+                                            if root.sel-table == "sites" && root.sel-row == i && root.sel-has: MenuItem {
+                                                title: @tr("Copy selected");
+                                                activated => { root.sel-copy(); }
+                                            }
+                                            if cm-site.menu-col >= 0 && site-ta.cell-text(cm-site.menu-col) != "": MenuItem {
+                                                title: @tr("Copy value");
+                                                activated => { root.copy-value(site-ta.cell-text(cm-site.menu-col)); }
+                                            }
                                             MenuItem {
                                                 title: @tr("Change \"Via\"…");
                                                 activated => { root.site-change(i); }
@@ -3348,15 +3441,67 @@ export component AppWindow inherits Window {
 
                                             Rectangle { y: parent.height - 1px; height: 1px; background: P.row-line; }
 
+                                            // Строка: щелчок — выбрать, двойной — изменить, правый — меню; протянуть по тексту — выделить;
+                                            // обрезанный текст — подсказка с полной строкой.
                                             site-ta := TouchArea {
+                                                property <bool> dragging;
+                                                function inside-xy(x0: length, y0: length, w: length, h: length, x: length, y: length) -> bool {
+                                                    return x >= x0 && x < x0 + w && y >= y0 && y < y0 + h;
+                                                }
+                                                function cell-at(x: length, y: length) -> int {
+                                                    return self.inside-xy(sd.absolute-position.x, sd.absolute-position.y, sd.width, sd.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 0 : self.inside-xy(se.absolute-position.x, se.absolute-position.y, se.width, se.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 1 : self.inside-xy(st.absolute-position.x, st.absolute-position.y, st.width, st.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 2 : self.inside-xy(sh.absolute-position.x, sh.absolute-position.y, sh.width, sh.height, self.absolute-position.x + x, self.absolute-position.y + y) ? 3 : -1;
+                                                }
+                                                function cell-text(c: int) -> string {
+                                                    return c == 0 ? s.domain : c == 1 ? s.extra : c == 2 ? s.target : c == 3 ? s.target-hint : "";
+                                                }
+                                                function cell-over(c: int) -> bool {
+                                                    return c == 0 ? sd.overflows : c == 1 ? se.overflows : c == 2 ? st.overflows : c == 3 ? sh.overflows : false;
+                                                }
+                                                function update-tip() {
+                                                    if (self.has-hover && !self.pressed && self.cell-at(self.mouse-x, self.mouse-y) >= 0 && self.cell-over(self.cell-at(self.mouse-x, self.mouse-y))) {
+                                                        root.tip-request(self.cell-text(self.cell-at(self.mouse-x, self.mouse-y)), self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                                    } else {
+                                                        root.tip-hide();
+                                                    }
+                                                }
                                                 pointer-event(e) => {
+                                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) {
+                                                        self.dragging = false;
+                                                        root.sel-clear();
+                                                        root.tip-hide();
+                                                    }
+                                                    if (e.button == PointerEventButton.left && e.kind == PointerEventKind.up && self.dragging) {
+                                                        window-keys.focus();
+                                                    }
                                                     if (e.button == PointerEventButton.right && e.kind == PointerEventKind.up) {
                                                         root.selected-site = i;
+                                                        cm-site.menu-col = self.cell-at(self.mouse-x, self.mouse-y);
                                                         cm-site.show({ x: self.mouse-x, y: self.mouse-y });
                                                     }
                                                 }
-                                                clicked => { root.selected-site = i; }
+                                                moved => {
+                                                    if (self.pressed && !self.dragging && abs(self.mouse-x - self.pressed-x) > 3px && self.cell-at(self.pressed-x, self.pressed-y) >= 0) {
+                                                        self.dragging = true;
+                                                        root.selected-site = i;
+                                                        root.sel-table = "sites";
+                                                        root.sel-row = i;
+                                                        root.sel-col = self.cell-at(self.pressed-x, self.pressed-y);
+                                                        root.sel-x1 = self.pressed-x;
+                                                        root.sel-begin(self.cell-text(self.cell-at(self.pressed-x, self.pressed-y)));
+                                                    }
+                                                    if (self.dragging) {
+                                                        root.sel-x2 = self.mouse-x;
+                                                    }
+                                                }
+                                                clicked => {
+                                                    if (!self.dragging) {
+                                                        root.selected-site = i;
+                                                    }
+                                                }
                                                 double-clicked => { root.site-edit(i); }
+                                                changed mouse-x => { self.update-tip(); }
+                                                changed mouse-y => { self.update-tip(); }
+                                                changed has-hover => { self.update-tip(); }
                                             }
 
                                             HorizontalLayout {
@@ -3365,64 +3510,71 @@ export component AppWindow inherits Window {
                                                 spacing: 12px;
 
                                                 Rectangle {
-                                                    horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    preferred-width: 0px;
+                                                    width: root.site-w-domain;
                                                     clip: true;
 
                                                     HorizontalLayout {
                                                         spacing: 8px;
                                                         alignment: start;
 
-                                                        Text {
-                                                            text: s.domain;
-                                                            font-size: 13px;
-                                                            font-weight: 500;
-                                                            color: P.text;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
-                                                        if s.extra != "": Text {
-                                                            text: s.extra;
-                                                            font-size: 12px;
-                                                            color: P.dim;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
+                                                        sd := Cell {
+                                                                font-weight: 500;
+                                                                text: s.domain;
+                                                                selecting: root.sel-table == "sites" && root.sel-row == i && root.sel-col == 0;
+                                                                chars: root.sel-chars;
+                                                                sel-from: site-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: site-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        se := Cell {
+                                                                font-size: 12px;
+                                                                text-color: P.dim;
+                                                                text: s.extra;
+                                                                selecting: root.sel-table == "sites" && root.sel-row == i && root.sel-col == 1;
+                                                                chars: root.sel-chars;
+                                                                sel-from: site-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: site-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
                                                     }
                                                 }
 
                                                 Rectangle {
                                                     horizontal-stretch: 1;
-                                                    min-width: 0px;
-                                                    preferred-width: 0px;
+                                                    min-width: 240px;
                                                     clip: true;
 
                                                     HorizontalLayout {
                                                         spacing: 8px;
                                                         alignment: start;
 
-                                                        Text {
-                                                            text: s.target;
-                                                            font-family: "Segoe UI";
-                                                            font-size: s.target == @tr("Direct") ? 13px : 12.5px;
-                                                            color: s.target == @tr("No exit") ? P.warn-text : P.text;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
-                                                        if s.target-hint != "": Text {
-                                                            text: s.target-hint;
-                                                            font-size: 12px;
-                                                            color: s.target == @tr("No exit") ? P.warn-text : P.dim;
-                                                            vertical-alignment: center;
-                                                            overflow: elide;
-                                                        }
+                                                        st := Cell {
+                                                                font-size: s.target == @tr("Direct") ? 13px : 12.5px;
+                                                                text-color: s.target == @tr("No exit") ? P.warn-text : P.text;
+                                                                text: s.target;
+                                                                selecting: root.sel-table == "sites" && root.sel-row == i && root.sel-col == 2;
+                                                                chars: root.sel-chars;
+                                                                sel-from: site-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: site-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
+                                                        sh := Cell {
+                                                                font-size: 12px;
+                                                                text-color: s.target == @tr("No exit") ? P.warn-text : P.dim;
+                                                                text: s.target-hint;
+                                                                selecting: root.sel-table == "sites" && root.sel-row == i && root.sel-col == 3;
+                                                                chars: root.sel-chars;
+                                                                sel-from: site-ta.absolute-position.x + root.sel-x1 - self.absolute-position.x;
+                                                                sel-to: site-ta.absolute-position.x + root.sel-x2 - self.absolute-position.x;
+                                                                char-selected(k, on) => { root.sel-char(k, on); }
+                                                            }
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                 }
+                            }
                             }
                         }
                     }
