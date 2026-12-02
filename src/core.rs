@@ -17,6 +17,44 @@ use std::sync::{Arc, Mutex};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const LOG_LINES: usize = 500;
+/// «Отлавливать подключения»: сколько последних соединений держать (в памяти, не на диске).
+pub const CONN_LINES: usize = 50;
+
+/// Соединение из журнала Xray: время, откуда (тег входа), куда (адрес:порт), через что (тег выхода).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conn {
+    pub time: String,
+    pub inbound: String,
+    pub dest: String,
+    pub outbound: String,
+}
+
+static CONNS: Mutex<VecDeque<Conn>> = Mutex::new(VecDeque::new());
+
+/// Последние соединения, старые первыми.
+pub fn conns() -> Vec<Conn> {
+    CONNS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect()
+}
+
+pub fn conns_clear() {
+    CONNS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// «from tcp:127.0.0.1:57706 accepted tcp:example.org:443 [port-18299 -> nlx]» (без времени Xray). `>>` — правило не
+/// нашлось, выход по умолчанию. Служебный DNS (входы и выходы DNS Shuntway) — не соединения пользователя: пропуск.
+fn parse_conn(line: &str) -> Option<Conn> {
+    let rest = line.strip_prefix("from ")?;
+    let (_, rest) = rest.split_once(" accepted ")?;
+    let (dest, rest) = rest.split_once(" [")?;
+    let tags = rest.split(']').next()?;
+    let (inb, outb) = tags.split_once(" -> ").or_else(|| tags.split_once(" >> "))?;
+    let dest = dest.split_once(':').filter(|(n, _)| *n == "tcp" || *n == "udp").map_or(dest, |(_, d)| d);
+    let dns = |t: &str| t.starts_with("dns-") || t == crate::xrayconf::DNS_OUT || t == crate::xrayconf::DNS_SW || t == "api";
+    if dns(inb) || dns(outb) {
+        return None;
+    }
+    Some(Conn { time: clock(), inbound: inb.trim().into(), dest: dest.into(), outbound: outb.trim().into() })
+}
 
 #[derive(Clone, Default)]
 pub struct Log(Arc<Mutex<VecDeque<String>>>);
@@ -286,6 +324,22 @@ fn read_output(stream: Box<dyn std::io::Read + Send>, log: Log, tail: Arc<Mutex<
                 Err(_) => break,
             }
             let line = strip_xray_time(String::from_utf8_lossy(&buf).trim());
+            // Журнал соединений (только при «Отлавливать подключения») — в свой короткий список, не в журнал.
+            // У его строк время Xray без «[уровня]»: «2026/12/02 20:52:48.328950 from …».
+            let line = match line.split_once(" from ") {
+                Some((ts, rest)) if ts.len() < 30 && ts.starts_with("20") && ts.as_bytes().get(4) == Some(&b'/') => format!("from {rest}"),
+                _ => line,
+            };
+            if line.starts_with("from ") && line.contains(" accepted ") {
+                if let Some(c) = parse_conn(&line) {
+                    let mut q = CONNS.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.len() >= CONN_LINES {
+                        q.pop_front();
+                    }
+                    q.push_back(c);
+                }
+                continue;
+            }
             // Заставка Xray при запуске — не события: в журнал не пишем.
             let banner = line.is_empty()
                 || line.starts_with("Xray ")
@@ -669,6 +723,17 @@ impl Drop for Job {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn access_lines_become_connections() {
+        let c = super::parse_conn("from tcp:127.0.0.1:57706 accepted tcp:example.org:443 [port-18299 -> nlx]").unwrap();
+        assert_eq!((c.inbound.as_str(), c.dest.as_str(), c.outbound.as_str()), ("port-18299", "example.org:443", "nlx"));
+        let c = super::parse_conn("from 198.18.0.1:5000 accepted udp:203.0.113.5:53 [tun >> block]").unwrap();
+        assert_eq!((c.inbound.as_str(), c.dest.as_str(), c.outbound.as_str()), ("tun", "203.0.113.5:53", "block"));
+        assert!(super::parse_conn("from tcp:198.18.0.2:1 accepted udp:198.18.0.2:53 [tun -> dns-out]").is_none());
+        assert!(super::parse_conn("[Warning] core: something").is_none());
+        assert_eq!(super::strip_xray_time("2026/12/02 20:52:48.328950 [Warning] core: x"), "[Warning] core: x");
+    }
+
     use super::*;
 
     #[test]

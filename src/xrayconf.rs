@@ -444,7 +444,8 @@ pub fn rules(s: &Settings, busy: &[u16]) -> Vec<Value> {
 
 pub fn full_config(s: &Settings, caps: Caps, busy: &[u16]) -> Value {
     let mut c = json!({
-        "log": { "loglevel": "warning", "access": "none" },
+        // Журнал соединений — только по галочке «Отлавливать подключения», в вывод Xray (не в файл).
+        "log": { "loglevel": "warning", "access": if s.capture { "" } else { "none" } },
         "api": { "tag": "api", "listen": format!("127.0.0.1:{}", s.api_port), "services": ["RoutingService", "HandlerService"] },
         "inbounds": inbounds(s, caps, busy),
         "outbounds": outbounds(s, busy),

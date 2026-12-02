@@ -129,6 +129,10 @@ pub struct Settings {
     /// шифрованного DNS через них (выход → порт), адреса сайтов из ответов DNS (домен → адреса).
     #[serde(skip)]
     pub dns_port: u16,
+    /// «Отлавливать подключения» (журнал): Xray выводит журнал соединений, Shuntway держит последние
+    /// `core::CONN_LINES` в памяти. Не сохраняется: после запуска всегда выключено.
+    #[serde(skip)]
+    pub capture: bool,
     #[serde(skip)]
     pub dns_up: std::collections::BTreeMap<String, u16>,
     #[serde(skip)]

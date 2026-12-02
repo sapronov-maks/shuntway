@@ -38,7 +38,12 @@ fn agent() -> ureq::Agent {
 /// Последний выпуск для этой системы. `None` — в выпуске нет файла для неё (выпуск без Linux-сборки или она ещё
 /// собирается — GitHub Actions выкладывает её через несколько минут): обновления нет, это не ошибка.
 pub fn latest() -> Result<Option<Release>, String> {
-    let v: serde_json::Value = agent().get(API).call().map_err(|e| format!("GitHub: {e}"))?.into_json().map_err(|e| format!("GitHub: {e}"))?;
+    // Только отладочная сборка, для проверки обновления целиком на подставном выпуске. В выпуске этой строки нет.
+    #[cfg(debug_assertions)]
+    let api = std::env::var("SHUNTWAY_TEST_UPDATE_API").unwrap_or_else(|_| API.to_string());
+    #[cfg(not(debug_assertions))]
+    let api = API.to_string();
+    let v: serde_json::Value = agent().get(&api).call().map_err(|e| format!("GitHub: {e}"))?.into_json().map_err(|e| format!("GitHub: {e}"))?;
     if !has_asset(&v) {
         return Ok(None);
     }

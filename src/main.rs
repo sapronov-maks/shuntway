@@ -1234,6 +1234,13 @@ fn fill(w: &AppWindow, a: &App) {
 fn fill_log(w: &AppWindow, a: &App) {
     let mut lines = a.log.tail(500);
     lines.reverse();
+    // «Отлавливать подключения»: соединения — вперемешку с событиями, по времени (у них свой короткий список).
+    let conns = core::conns();
+    if !conns.is_empty() {
+        lines.extend(conns.iter().map(|c| format!("{}  {}", c.time, a.conn_text(c))));
+        lines.sort_by(|x, y| x.get(..8).cmp(&y.get(..8)));
+    }
+    w.set_capture(a.s.capture);
     let rows: Vec<LogRow> = lines
         .into_iter()
         .map(|l| {
@@ -2273,6 +2280,10 @@ fn latin_key(text: &str) -> Option<char> {
 
 fn build_window() -> AppWindow {
     let w = AppWindow::new().expect("window");
+    // Linux: имя приложения окна (Wayland app_id, X11 WM_CLASS) — по нему рабочий стол находит shuntway.desktop и
+    // ставит свой значок в заголовок и панель задач (иначе — общий значок).
+    #[cfg(target_os = "linux")]
+    let _ = slint::set_xdg_app_id("shuntway");
     apply_ui_language(app().s.language);
 
     // Шапка
@@ -3577,14 +3588,44 @@ fn build_window() -> AppWindow {
     });
 
     // Журнал
+    w.on_capture_set(|on| {
+        let r = app().set_capture(on);
+        if let Err(e) = r {
+            show_message(e, true);
+        }
+        // Пока подключения отлавливаются — открытый журнал раз в 2 с подтягивает новые строки; выключено — таймера нет.
+        thread_local!(static CONN_TIMER: slint::Timer = slint::Timer::default());
+        let on = engine::try_app().is_some_and(|a| a.s.capture);
+        CONN_TIMER.with(|t| {
+            if !on {
+                t.stop();
+            } else if !t.running() {
+                t.start(slint::TimerMode::Repeated, Duration::from_secs(2), || {
+                    with_win(|w| {
+                        if w.get_page() == 3 && w.get_settings_page() == 2 && w.window().is_visible() {
+                            if let Some(a) = engine::try_app() {
+                                fill_log(w, &a);
+                            }
+                        }
+                    });
+                });
+            }
+        });
+        refresh();
+    });
     w.on_log_copy(|| {
-        let mut lines = app().log.tail(500);
+        let a = app();
+        let mut lines = a.log.tail(500);
         lines.reverse();
+        lines.extend(core::conns().iter().map(|c| format!("{}  {}", c.time, a.conn_text(c))));
+        lines.sort_by(|x, y| x.get(..8).cmp(&y.get(..8)));
+        drop(a);
         // Переводы строк — как в системе: в Windows блокнот иначе склеит строки.
         copy(lines.join(if cfg!(windows) { "\r\n" } else { "\n" }));
     });
     w.on_log_clear(|| {
         app().log.clear();
+        core::conns_clear();
         refresh();
     });
 

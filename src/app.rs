@@ -1088,6 +1088,42 @@ impl App {
         Ok(String::new())
     }
 
+    /// «Отлавливать подключения»: Xray выводит журнал соединений (включение и выключение — перезапуск Xray).
+    pub fn set_capture(&mut self, on: bool) -> Result<(), String> {
+        if self.s.capture == on {
+            return Ok(());
+        }
+        let mut next = self.s.clone();
+        next.capture = on;
+        self.commit(next)?;
+        if !on {
+            core::conns_clear();
+        }
+        Ok(())
+    }
+
+    /// Соединение для журнала: «откуда → куда → через что» словами окна.
+    pub fn conn_text(&self, c: &core::Conn) -> String {
+        let from = if c.inbound == xrayconf::TUN_TAG {
+            t!("interception", "перехват").to_string()
+        } else if let Some(n) = c.inbound.strip_prefix("port-").and_then(|n| n.parse::<u16>().ok()) {
+            match self.s.port(n).map(|p| p.name.trim()).filter(|n| !n.is_empty()) {
+                Some(name) => tf!("port {n} ({name})", "порт {n} ({name})"),
+                None => tf!("port {n}", "порт {n}"),
+            }
+        } else if let Some(n) = c.inbound.strip_prefix("launch-").and_then(|n| n.parse::<u16>().ok()) {
+            self.s.launch_ports().find(|(_, x)| *x == n).map(|(p, _)| p.name.clone()).unwrap_or_else(|| tf!("port {n}", "порт {n}"))
+        } else {
+            c.inbound.clone()
+        };
+        let via = match c.outbound.as_str() {
+            crate::model::DIRECT => t!("direct", "напрямую").to_string(),
+            crate::model::BLOCK => t!("blocked", "блок").to_string(),
+            id => self.s.proxy(id).map(|p| p.label()).unwrap_or_else(|| id.to_string()),
+        };
+        format!("{from} → {} → {via}", c.dest)
+    }
+
     /// Вид окна (свёрнутые пункты, ширина списка групп) — только сохранить.
     pub fn set_view(&mut self, v: View) -> Result<(), String> {
         self.s.view = v;

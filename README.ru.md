@@ -103,6 +103,9 @@ Shuntway (`C:\Program Files\Shuntway\core`), рабочие файлы — в `%
    запускать только вы. Убрать — `shuntway-x86_64.AppImage --remove-helper`.
 3. Трей: в KDE, Cinnamon, XFCE, MATE есть; в GNOME нужно расширение AppIndicator (в Ubuntu — есть). Без трея
    закрытие окна спрашивает, выйти ли (чтобы Shuntway работала дальше — сверните окно).
+4. При запуске AppImage добавляет себя в меню приложений (`~/.local/share/applications/shuntway.desktop` и значок) —
+   так рабочий стол показывает значок Shuntway у окна. Перенесли AppImage — следующий запуск поправит путь и там,
+   и в автозапуске.
 
 Настройки — в `~/.config/shuntway`, Xray — в `~/.local/share/shuntway`. Перехват, защита и DNS — как у сервера Linux
 (ниже). `--unblock` снимает постоянную защиту, если окно не открывается.

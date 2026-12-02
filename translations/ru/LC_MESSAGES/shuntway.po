@@ -914,3 +914,9 @@ msgstr "Копировать выделенное"
 
 msgid "Copy value"
 msgstr "Копировать значение"
+
+msgid "Catch connections"
+msgstr "Отлавливать подключения"
+
+msgid "Shows the last 50 connections in the log: from where → to where → through what. Kept in memory only, nothing is written to disk. Turning it on or off restarts Xray; after Shuntway restarts it is off."
+msgstr "Показывает в журнале последние 50 подключений: откуда → куда → через что. Только в памяти, на диск ничего не пишется. Включение и выключение перезапускает Xray; после перезапуска Shuntway — выключено."

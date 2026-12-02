@@ -105,6 +105,9 @@ turn off **Settings → General → Leak protection → Permanent protection**. 
    system folder that only you can run it from. `shuntway-x86_64.AppImage --remove-helper` removes it.
 3. Tray: KDE, Cinnamon, XFCE, MATE have it; in GNOME it needs the AppIndicator extension (Ubuntu has it). Without
    a tray, closing the window asks whether to quit (minimize the window to keep Shuntway running).
+4. On start the AppImage adds itself to the app menu (`~/.local/share/applications/shuntway.desktop` and its icon) —
+   that is how the desktop shows the Shuntway icon on the window. Moved the AppImage — the next start fixes the path
+   there and in autostart.
 
 Settings are in `~/.config/shuntway`, Xray in `~/.local/share/shuntway`. Interception, protection and DNS work as on
 the Linux server (below). `--unblock` removes permanent protection if the window does not open.

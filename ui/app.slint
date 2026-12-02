@@ -1067,6 +1067,9 @@ export component AppWindow inherits Window {
     in-out property <length> port-w-ip: 110px;
     in-out property <length> port-w-country: 95px;
     callback col-saved(string, int);
+    // Журнал: «Отлавливать подключения» (по умолчанию выключено).
+    in-out property <bool> capture;
+    callback capture-set(bool);
     // «Программы» и «Сайты»: первая колонка тянется мышью, «Через» — остаток.
     in-out property <length> prog-w-app: 380px;
     in-out property <length> site-w-domain: 320px;
@@ -4432,6 +4435,31 @@ export component AppWindow inherits Window {
                                     color: P.text;
                                     horizontal-stretch: 1;
                                     vertical-alignment: center;
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    horizontal-stretch: 0;
+                                    padding-right: 8px;
+                                    ToggleSwitch {
+                                        y: (parent.height - self.height) / 2;
+                                        checked: root.capture;
+                                        toggled => { root.capture-set(!root.capture); }
+                                    }
+                                    Text {
+                                        text: @tr("Catch connections") + "  (?)";
+                                        font-size: 13px;
+                                        color: P.text;
+                                        vertical-alignment: center;
+                                        TouchArea {
+                                            changed has-hover => {
+                                                if self.has-hover {
+                                                    root.show-hint(@tr("Shows the last 50 connections in the log: from where → to where → through what. Kept in memory only, nothing is written to disk. Turning it on or off restarts Xray; after Shuntway restarts it is off."));
+                                                } else {
+                                                    root.hide-hint(@tr("Shows the last 50 connections in the log: from where → to where → through what. Kept in memory only, nothing is written to disk. Turning it on or off restarts Xray; after Shuntway restarts it is off."));
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 AppButton {
                                     text: @tr("Copy");

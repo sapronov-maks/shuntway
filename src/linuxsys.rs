@@ -507,6 +507,36 @@ pub fn route(name: &str, ip: std::net::IpAddr, bits: u8, add: bool) -> Result<()
     root_sh(&cmd).map(|_| ()).map_err(|e| tf!("route {net}: {e}", "маршрут {net}: {e}"))
 }
 
+/// Значок и ярлык в меню приложений (`~/.local/share`) для AppImage: по ним рабочий стол показывает значок
+/// Shuntway у окна (Wayland ищет его по имени приложения окна, `shuntway`). Пишется, только если поменялось
+/// (первый запуск, AppImage перенесли). Не AppImage (пакет, сборка) — ничего: у пакета свои файлы.
+pub fn desktop_entry_sync(icon: &[u8]) -> Result<bool, String> {
+    let Some(exe) = std::env::var_os("APPIMAGE").map(PathBuf::from) else { return Ok(false) };
+    if is_root() {
+        return Ok(false);
+    }
+    let data = env_path("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share"));
+    let png = data.join("icons/hicolor/256x256/apps/shuntway.png");
+    let entry = data.join("applications/shuntway.desktop");
+    let text = format!(
+        "[Desktop Entry]\nType=Application\nName=Shuntway\nComment=Every app, port and site gets its own exit\nComment[ru]=У каждой программы, порта и сайта — свой выход\nExec={}\nIcon={}\nTerminal=false\nCategories=Network;\nStartupWMClass=shuntway\n", // i18n: keep — ярлык .desktop: оба языка в одном файле
+        desktop_quote(&exe.to_string_lossy()),
+        png.display()
+    );
+    let mut changed = false;
+    for (f, bytes) in [(&png, icon), (&entry, text.as_bytes())] {
+        if std::fs::read(f).ok().as_deref() == Some(bytes) {
+            continue;
+        }
+        if let Some(d) = f.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+        }
+        std::fs::write(f, bytes).map_err(|e| format!("{}: {e}", f.display()))?;
+        changed = true;
+    }
+    Ok(changed)
+}
+
 fn autostart_file() -> PathBuf {
     env_path("XDG_CONFIG_HOME").unwrap_or_else(|| home().join(".config")).join("autostart").join("shuntway.desktop")
 }
@@ -547,6 +577,21 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     std::fs::write(&f, text).map_err(|e| format!("{}: {e}", f.display()))
+}
+
+/// Автозапуск включён, а файл указывает на старое место (AppImage перенесли) — переписать на нынешнее. Ok(true) —
+/// поправлено.
+pub fn autostart_fix() -> Result<bool, String> {
+    if is_root() || autostart_on() != Some(true) {
+        return Ok(false);
+    }
+    let exe = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()).ok_or("exe")?;
+    let text = std::fs::read_to_string(autostart_file()).map_err(|e| e.to_string())?;
+    let want = format!("Exec={} --tray", desktop_quote(&exe.to_string_lossy()));
+    if text.lines().any(|l| l.trim() == want) {
+        return Ok(false);
+    }
+    set_autostart(true).map(|_| true)
 }
 
 /// Есть ли файл автозапуска (и не выключен ли он в настройках рабочего стола: `Hidden=true`).

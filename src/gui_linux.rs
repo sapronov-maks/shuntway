@@ -349,6 +349,16 @@ pub fn linux_main() {
         EXE.set(exe).ok();
     }
     engine::init(App::load(), on_note);
+    // AppImage перенесли в другое место — автозапуск указывает на прежнее: поправить.
+    match sys::autostart_fix() {
+        Ok(true) => app().log.push(t!("autostart: path updated to where Shuntway is now", "автозапуск: путь поправлен на нынешнее место Shuntway")),
+        Ok(false) => {}
+        Err(e) => app().log.push(tf!("autostart: {e}", "автозапуск: {e}")),
+    }
+    // Значок окна и ярлык в меню приложений (для AppImage).
+    if let Err(e) = sys::desktop_entry_sync(include_bytes!("../res/linux/shuntway.png")) {
+        app().log.push(tf!("app menu shortcut: {e}", "ярлык в меню приложений: {e}"));
+    }
     if let Err(e) = sys::serve(on_request) {
         app().log.push(tf!("failed to open the command socket: {e}", "сокет команд не открылся: {e}"));
     }
