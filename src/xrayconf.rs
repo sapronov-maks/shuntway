@@ -5,7 +5,7 @@
 //! Системные настройки не трогаем: маршруты и адаптер — только у самого TUN Xray, исчезают вместе с ним. Защита от
 //! утечек (фильтры WFP) — не здесь и не в Xray, а в `firewall.rs`.
 
-use crate::model::{parse_address, Address, Mode, Port, ProxyKind, Settings, Vless, BLOCK, DIRECT};
+use crate::model::{parse_address, Address, Mode, Port, ProxyKind, Settings, Target, Vless, BLOCK, DIRECT};
 use serde_json::{json, Value};
 
 /// Что умеет система / версия Xray.
@@ -48,6 +48,11 @@ pub fn port_tag(p: &Port) -> String {
     format!("port-{}", p.port)
 }
 
+/// Вход проверки текущего сервера «Авто» группы (`Settings::probe_ports`).
+pub fn probe_tag(gid: &str) -> String {
+    format!("probe-{gid}")
+}
+
 
 /// Путь к самому shuntway.exe для правила «напрямую» (его проверки прокси не должны уходить в перехват).
 /// Путь — настоящий (регистр и папки без ссылок), как у программ пользователя: Xray сравнивает пути с учётом
@@ -70,6 +75,9 @@ pub fn inbounds(s: &Settings, caps: Caps, busy: &[u16]) -> Vec<Value> {
         if let Some(port) = s.dns_up.get(&id) {
             v.push(json!({ "tag": dns_up_tag(&id), "protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": { "auth": "noauth", "udp": false } }));
         }
+    }
+    for (gid, port) in &s.probe_ports {
+        v.push(json!({ "tag": probe_tag(gid), "protocol": "http", "listen": "127.0.0.1", "port": port }));
     }
     for (_, port) in s.launch_ports().filter(|(_, n)| !busy.contains(n)) {
         v.push(json!({ "tag": launch_tag(port), "protocol": "socks", "listen": "127.0.0.1", "port": port, "settings": { "auth": "noauth", "udp": true, "ip": "127.0.0.1" } }));
@@ -378,6 +386,11 @@ pub fn rules(s: &Settings, busy: &[u16]) -> Vec<Value> {
             r.push(json!({ "ruleTag": format!("dns-up {id}"), "inboundTag": [dns_up_tag(&id)], "outboundTag": id }));
         }
     }
+    // Проверка «Авто»: вход probe-<группа> → тот же выход, куда сейчас идёт трафик этого «Авто».
+    for gid in s.probe_ports.keys() {
+        let out = s.out_tag(&Target::Proxy(crate::subscription::auto_id(gid)));
+        r.push(json!({ "ruleTag": format!("probe {gid}"), "inboundTag": [probe_tag(gid)], "outboundTag": out }));
+    }
     let default = if s.mode.uses_vpn() { s.vpn_tag() } else { DIRECT.to_string() };
     let ports: Vec<&Port> = live_ports(s, busy).collect();
     // Порт для всей сети не пускает соседей к самому ноутбуку (API Xray, WSL, локальные серверы).
@@ -510,6 +523,23 @@ pub mod tests {
 
     fn find<'a>(rules: &'a [Value], tag: &str) -> &'a Value {
         rules.iter().find(|r| r["ruleTag"] == tag).unwrap_or_else(|| panic!("{tag} нет в {:?}", tags(rules)))
+    }
+
+    /// Вход проверки «Авто»: на 127.0.0.1, правило — в тот же выход, куда сейчас идёт трафик этого «Авто».
+    #[test]
+    fn probe_inbound_follows_auto() {
+        let mut s = sample();
+        s.groups[1].auto = true;
+        s.groups[1].autosel.pick = "gh7".into();
+        s.vpn = Some(crate::subscription::auto_id("g2"));
+        s.probe_ports.insert("g2".into(), 40123);
+        let c = full_config(&s, Caps::default(), &[]);
+        let ins = c["inbounds"].as_array().unwrap();
+        let p = ins.iter().find(|i| i["tag"] == "probe-g2").unwrap();
+        assert_eq!((p["listen"].as_str(), p["port"].as_u64(), p["protocol"].as_str()), (Some("127.0.0.1"), Some(40123), Some("http")));
+        let r = rules(&s, &[]);
+        assert_eq!(find(&r, "probe g2")["outboundTag"], "gh7");
+        assert_eq!(find(&r, "probe g2")["inboundTag"][0], "probe-g2");
     }
 
     #[test]

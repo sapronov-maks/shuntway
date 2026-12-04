@@ -167,7 +167,7 @@ pub fn tray_available() -> bool {
 pub fn update_tray(a: &App) {
     let state = if !a.s.enabled { "off" } else if a.failure.is_some() || !a.busy.is_empty() { "bad" } else { "ok" };
     let upd = engine::update_available(a);
-    let key = format!("{state}|{:?}|{}|{:?}|{}|{}|{upd}", a.s.mode, a.s.enabled, a.failure, a.s.firewall, shuntway::i18n::ru());
+    let key = format!("{state}|{:?}|{}|{:?}|{}|{}|{upd}|{:?}", a.s.mode, a.s.enabled, a.failure, a.s.firewall, shuntway::i18n::ru(), tray_autos(a));
     let changed = TRAY_KEY.with(|k| {
         let mut k = k.borrow_mut();
         if *k == key { false } else { *k = key; true }
@@ -190,6 +190,11 @@ pub fn update_tray(a: &App) {
     items.push(Item::Separator);
     for (i, mode) in Mode::ALL.iter().enumerate() {
         items.push(Item::Check(format!("mode:{i}"), mode.title().into(), a.s.mode == *mode));
+    }
+    let autos = tray_autos(a);
+    if !autos.is_empty() {
+        items.push(Item::Separator);
+        items.extend(autos.into_iter().map(|(id, label)| Item::Normal(id, label)));
     }
     items.push(Item::Separator);
     items.push(Item::Normal("quit".into(), t!("Quit", "Выход").into()));

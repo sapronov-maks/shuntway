@@ -97,6 +97,31 @@ pub fn try_app() -> Option<MutexGuard<'static, App>> {
     }
 }
 
+/// Идут проходы проверок нескольких групп по очереди (расписание, «Назначенные»): перезапуск Xray после ухода «Авто»
+/// с упавшего — один, в конце прохода (`restart_when_idle`).
+static BATCHES: AtomicUsize = AtomicUsize::new(0);
+
+/// Проход проверок нескольких групп: перезапуск Xray (если «Авто» ушёл с упавшего) — после всех.
+fn batch<T>(f: impl FnOnce() -> T) -> T {
+    BATCHES.fetch_add(1, Ordering::SeqCst);
+    let r = f();
+    BATCHES.fetch_sub(1, Ordering::SeqCst);
+    restart_when_idle();
+    r
+}
+
+/// «Авто» ушёл с упавшего сервера — перезапуск Xray, когда закончились все идущие проверки групп: один на всех.
+fn restart_when_idle() {
+    if BATCHES.load(Ordering::SeqCst) > 0 || !busy_mut().groups.is_empty() {
+        return;
+    }
+    let r = app().restart_if_due();
+    if let Err(e) = r {
+        app().log.push(e);
+    }
+    note(Note::Changed);
+}
+
 fn busy_mut() -> MutexGuard<'static, Busy> {
     BUSY.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -159,20 +184,110 @@ pub fn startup() {
             note(Note::Message(e, true));
         }
         note(Note::Changed);
+        watch_network();
         scheduler();
     });
+}
+
+// ── Смена сети и выход из сна
+
+/// События сети от системы (`sys::watch_network`): `true` — после сна.
+static NET_EVENTS: OnceLock<Mutex<std::sync::mpsc::Sender<bool>>> = OnceLock::new();
+
+fn on_net_event(slept: bool) {
+    if let Some(tx) = NET_EVENTS.get() {
+        let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send(slept);
+    }
+}
+
+/// Сменилась сеть или компьютер проснулся — проверить текущие серверы выбранных «Авто». Без таймеров: поток ждёт
+/// события; пачку событий (переподключение Wi-Fi — их десятки) собирает 5 с тишины. Сеть та же (отпечаток прежний:
+/// служебные адреса, свой адаптер перехвата) и не спали — ничего; сети нет — ждём, пока появится.
+fn watch_network() {
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    if NET_EVENTS.set(Mutex::new(tx)).is_err() {
+        return;
+    }
+    crate::sys::watch_network(on_net_event);
+    std::thread::spawn(move || {
+        let mut last = crate::sys::net_fingerprint();
+        while let Ok(mut slept) = rx.recv() {
+            loop {
+                match rx.recv_timeout(Duration::from_secs(5)) {
+                    Ok(s) => slept |= s,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            let now = crate::sys::net_fingerprint();
+            if now.is_empty() || (now == last && !slept) {
+                last = now;
+                continue;
+            }
+            last = now;
+            check_current_autos(if slept { t!("after sleep", "после сна") } else { t!("network changed", "сменилась сеть") });
+        }
+    });
+}
+
+/// Пункт трея «Сменить сервер»: «Авто» группы — на лучший из остальных по прошлой проверке, с перезапуском Xray.
+pub fn auto_next(gid: &str) -> Result<String, String> {
+    let r = app().auto_next(gid);
+    restart_when_idle();
+    note(Note::Changed);
+    r
+}
+
+/// Проверка текущего сервера каждого выбранного «Авто» через рабочий Xray и тот же выход (вход `probe-<группа>`).
+/// Не ответил — сразу ещё раз; снова нет — «Авто» уходит на лучший по прошлой проверке (группа заново не
+/// проверяется) и Xray перезапускается (соединения через упавший висят). Выключено, экономия — ничего.
+pub fn check_current_autos(why: &str) {
+    let targets = {
+        let a = app();
+        if !a.s.enabled || a.s.eco.is_some() {
+            return;
+        }
+        a.probe_targets()
+    };
+    if targets.is_empty() {
+        return;
+    }
+    batch(|| {
+        for (gid, server, port) in targets {
+            // Группу сейчас проверяют целиком — её «Авто» решит та проверка.
+            if busy_mut().groups.contains(&gid) {
+                continue;
+            }
+            let mut r = check::via_port(port);
+            if !r.0.ok {
+                std::thread::sleep(Duration::from_secs(1));
+                r = check::via_port(port);
+            }
+            let mut a = app();
+            if r.0.ok {
+                a.set_check(&server, r.0, r.1);
+                continue;
+            }
+            let label = a.proxy_label(&server).unwrap_or_default();
+            a.log.push(tf!("{why}: Auto server {label} is not responding", "{why}: сервер «Авто» {label} не отвечает"));
+            if let Err(e) = a.auto_failed(&gid, &server, r.0, r.1) {
+                a.log.push(e);
+            }
+        }
+    });
+    note(Note::Changed);
 }
 
 /// Подписки, «Авто» и суточная проверка обновлений — по срокам (подошёл срок — сразу, иначе ждём ближайший).
 fn scheduler() {
     loop {
         let now = now_secs();
-        let (subs, subs_next, autos, autos_next, last_update) = {
+        let (subs, subs_next, autos, autos_next, last_update, update_check) = {
             let a = app();
             let (subs, subs_next) = a.subs_due(now);
             let (autos, autos_next) = a.autos_due(now);
             let autos: Vec<(String, bool)> = autos.into_iter().map(|gid| (gid.clone(), group_light(&a, &gid))).collect();
-            (subs, subs_next, autos, autos_next, a.s.last_update_check)
+            (subs, subs_next, autos, autos_next, a.s.last_update_check, a.s.update_check)
         };
         for id in subs {
             std::thread::spawn(move || update_subscription(&id, false));
@@ -180,17 +295,20 @@ fn scheduler() {
         // По очереди, одним потоком: у групп одной подписки серверы общие — следующая берёт готовые результаты.
         if !autos.is_empty() {
             std::thread::spawn(move || {
-                for (gid, light) in autos {
-                    check_group(&gid, light, false);
-                }
+                batch(|| {
+                    for (gid, light) in autos {
+                        check_group(&gid, light, false);
+                    }
+                })
             });
         }
-        let update_at = last_update + DAY;
-        if update_at <= now && !UPDATING.swap(true, Ordering::SeqCst) {
+        // Поиск новой версии раз в сутки — если не выключен («Режим экономии» — только кнопкой).
+        let update_at = update_check.then_some(last_update + DAY);
+        if update_at.is_some_and(|t| t <= now) && !UPDATING.swap(true, Ordering::SeqCst) {
             std::thread::spawn(background_update_check);
         }
         // Идущее (сроки уже прошли) разбудит по окончании; ближайший будущий срок — не чаще раза в минуту.
-        let next = [subs_next, autos_next, Some(update_at)].into_iter().flatten().min().unwrap_or(now + 3600);
+        let next = [subs_next, autos_next, update_at].into_iter().flatten().min().unwrap_or(now + 3600);
         sleep(Duration::from_secs(next.saturating_sub(now).clamp(60, 3600)));
     }
 }
@@ -204,6 +322,17 @@ fn group_light(a: &App, gid: &str) -> bool {
 /// Проверка группы: все её прокси, потом «Авто» (если включён) выбирает лучший. Ждёт окончания. Сообщение — для
 /// проверки по кнопке (`manual`); `None` — группа уже проверяется или проверять нечего.
 pub fn check_group(gid: &str, light: bool, manual: bool) -> Option<String> {
+    let (done, ok, checked, switched) = check_group_counts(gid, light, manual)?;
+    let mut msg = checked_message(done, ok, checked);
+    if let Some(s) = switched {
+        msg.push_str(" · ");
+        msg.push_str(&s);
+    }
+    Some(msg)
+}
+
+/// Как `check_group`, итогом: (проверено, отвечают, разных серверов, сообщение о переключении «Авто»).
+fn check_group_counts(gid: &str, light: bool, manual: bool) -> Option<(usize, usize, usize, Option<String>)> {
     if !busy_mut().groups.insert(gid.to_string()) {
         return None;
     }
@@ -220,6 +349,37 @@ pub fn check_group(gid: &str, light: bool, manual: bool) -> Option<String> {
         busy_mut().groups.remove(gid);
         return None;
     };
+    let (done, ok, checked) = run_checks(items, exe, light, v6);
+    let switched = if is_auto {
+        match app().auto_checked(gid, now_secs()) {
+            Ok(m) => m,
+            Err(e) => {
+                app().log.push(e);
+                None
+            }
+        }
+    } else {
+        let _ = app().save();
+        None
+    };
+    busy_mut().groups.remove(gid);
+    restart_when_idle();
+    note(Note::Changed);
+    wake();
+    Some((done, ok, checked, switched))
+}
+
+fn checked_message(done: usize, ok: usize, checked: usize) -> String {
+    if checked < done {
+        tf!("Checked {done} (different servers: {checked}), responding: {ok}", "Проверено {done} (разных серверов: {checked}), отвечают {ok}")
+    } else {
+        tf!("Checked {done}, responding: {ok}", "Проверено {done}, отвечают {ok}")
+    }
+}
+
+/// Проверить прокси списком (ждёт окончания): одинаковые серверы — один раз, недавно проверенные — готовым
+/// результатом. Итог: (проверено строк, отвечают, разных серверов).
+fn run_checks(items: Vec<(String, ProxyKind)>, exe: Option<std::path::PathBuf>, light: bool, v6: bool) -> (usize, usize, usize) {
     let ids: Vec<String> = items.iter().map(|(id, _)| id.clone()).collect();
     busy_mut().checking.extend(ids.iter().cloned());
     note(Note::Changed);
@@ -266,34 +426,51 @@ pub fn check_group(gid: &str, light: bool, manual: bool) -> Option<String> {
         }
         note(Note::Progress);
     });
-    let switched = if is_auto {
-        match app().auto_checked(gid, now_secs()) {
-            Ok(m) => m,
-            Err(e) => {
-                app().log.push(e);
-                None
+    for id in &ids {
+        busy_mut().checking.remove(id);
+    }
+    (done.load(Ordering::Relaxed), ok.load(Ordering::Relaxed), checked)
+}
+
+/// «Проверить все» в «Назначенных»: выбранные где-то серверы, а «Авто» среди них — своей группой целиком.
+pub fn check_assigned() -> Option<String> {
+    const KEY: &str = "\u{0}assigned";
+    if !busy_mut().groups.insert(KEY.to_string()) {
+        return None;
+    }
+    let (items, autos, exe) = {
+        let a = app();
+        let mut items = Vec::new();
+        let mut autos = Vec::new();
+        for (id, _) in a.assigned() {
+            if let Some(gid) = id.strip_prefix(subscription::AUTO_PREFIX) {
+                autos.push(gid.to_string());
+            } else if let Some(p) = a.s.proxy(&id).filter(|p| !p.gone) {
+                items.push((id.clone(), p.kind.clone()));
             }
         }
-    } else {
-        let _ = app().save();
-        None
+        (items, autos, a.exe())
     };
-    {
-        let mut b = busy_mut();
-        b.groups.remove(gid);
-        for id in &ids {
-            b.checking.remove(id);
+    let (mut done, mut ok, mut checked) = if items.is_empty() { (0, 0, 0) } else { run_checks(items, exe, false, false) };
+    busy_mut().groups.remove(KEY);
+    let mut switched = Vec::new();
+    batch(|| {
+        for gid in autos {
+            if let Some((d, o, c, sw)) = check_group_counts(&gid, false, true) {
+                done += d;
+                ok += o;
+                checked += c;
+                switched.extend(sw);
+            }
         }
-    }
+    });
     note(Note::Changed);
     wake();
-    let (done, ok) = (done.load(Ordering::Relaxed), ok.load(Ordering::Relaxed));
-    let mut msg = if checked < done {
-        tf!("Checked {done} (different servers: {checked}), responding: {ok}", "Проверено {done} (разных серверов: {checked}), отвечают {ok}")
-    } else {
-        tf!("Checked {done}, responding: {ok}", "Проверено {done}, отвечают {ok}")
-    };
-    if let Some(s) = switched {
+    if done == 0 {
+        return None;
+    }
+    let mut msg = checked_message(done, ok, checked);
+    for s in switched {
         msg.push_str(" · ");
         msg.push_str(&s);
     }
@@ -417,7 +594,7 @@ pub fn check_proxy(id: &str) -> Option<String> {
 
 /// Скачать подписку и применить. Ждёт окончания; `None` — уже обновляется или такой нет. Фоновое
 /// (`manual` = false) пишет итог в журнал. Удалось — группы подписки с выбранным «Авто» проверяются заново
-/// (серверы могли смениться).
+/// (серверы могли смениться), если у подписки не снята галочка «Проверять серверы после обновления».
 pub fn update_subscription(id: &str, manual: bool) -> Option<Result<String, String>> {
     if !busy_mut().subs.insert(id.to_string()) {
         return None;
@@ -432,7 +609,7 @@ pub fn update_subscription(id: &str, manual: bool) -> Option<Result<String, Stri
         let mut a = app();
         let res = a.apply_fetched(id, fetched, now_secs());
         let autos: Vec<(String, bool)> =
-            if res.is_ok() { a.sub_autos_in_use(id).into_iter().map(|gid| (gid.clone(), group_light(&a, &gid))).collect() } else { Vec::new() };
+            if res.is_ok() && sub.check_after { a.sub_autos_in_use(id).into_iter().map(|gid| (gid.clone(), group_light(&a, &gid))).collect() } else { Vec::new() };
         if !manual {
             match &res {
                 Ok(m) if !m.is_empty() => a.log.push(m.clone()),
@@ -449,6 +626,13 @@ pub fn update_subscription(id: &str, manual: bool) -> Option<Result<String, Stri
         std::thread::spawn(move || check_group(&gid, light, false));
     }
     Some(res)
+}
+
+/// После загрузки копии настроек: скачать подписки, которых здесь ещё нет (в копии нет их серверов), — каждую в фоне.
+pub fn fetch_new_subscriptions() {
+    for id in app().subs_to_fetch() {
+        std::thread::spawn(move || update_subscription(&id, false));
+    }
 }
 
 // ── Обновления: Xray и сама Shuntway. «Проверить обновления» ставит всё новое; раз в сутки — только проверка и

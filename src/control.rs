@@ -252,7 +252,7 @@ fn run(args: &[String]) -> Out {
         // администратора не трогает файлы по чужой просьбе.
         "export" => {
             a.only(&[])?;
-            let v = serde_json::to_value(&app().s).map_err(|e| e.to_string())?;
+            let v = serde_json::to_value(app().s.for_export()).map_err(|e| e.to_string())?;
             Ok((String::new(), v))
         }
         "import" => {
@@ -260,6 +260,7 @@ fn run(args: &[String]) -> Out {
             let text = a.opt("settings").ok_or(t!("file missing", "не указан файл"))?;
             let v: Value = serde_json::from_str(text).map_err(|e| tf!("not Shuntway settings: {e}", "не настройки Shuntway: {e}"))?;
             let r = app().import_value(v);
+            engine::fetch_new_subscriptions();
             engine::wake();
             r.map(|m| (m, Value::Null))
         }
@@ -383,6 +384,10 @@ fn status() -> Out {
     if a.s.firewall {
         out.push(t!("Permanent leak protection: on", "Постоянная защита от утечек: включена").into());
     }
+    let eco = a.s.eco_on();
+    if eco {
+        out.push(t!("Economy mode: on (nothing in the background)", "Режим экономии: включён (в фоне ничего)").into());
+    }
     let xray = a.s.core_version.clone().unwrap_or_else(|| t!("not downloaded", "не скачан").into());
     out.push(match &a.latest {
         Some(l) if a.s.core_version.as_ref().is_some_and(|c| crate::updater::newer(l, c)) => tf!("Xray {xray} ({l} available)", "Xray {xray} (доступна {l})"),
@@ -413,6 +418,7 @@ fn status() -> Out {
         "error": a.failure,
         "vpn": a.s.vpn.as_ref().map(|id| json!({ "id": id, "label": vpn })),
         "leak_protection": a.s.firewall,
+        "economy": eco,
         "xray": { "version": a.s.core_version, "latest": a.latest },
         "startup": startup,
         "ports": ports_data,

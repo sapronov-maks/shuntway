@@ -603,6 +603,108 @@ pub fn autostart_on() -> Option<bool> {
     }
 }
 
+/// «Отпечаток» сети: интерфейсы с маршрутом по умолчанию (IPv4 и IPv6, без своего адаптера перехвата), их шлюзы и
+/// адреса (без `fe80::`). Сеть та же (событие от служебных адресов, контейнеров, своего адаптера) — отпечаток тот же.
+/// Только чтение (`/proc/net`, `getifaddrs`).
+pub fn net_fingerprint() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ifaces: Vec<String> = Vec::new();
+    // IPv4: строка «iface 00000000 шлюз …» — маршрут по умолчанию.
+    for l in std::fs::read_to_string("/proc/net/route").unwrap_or_default().lines().skip(1) {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() > 2 && f[1] == "00000000" && f[0] != crate::xrayconf::TUN_NAME {
+            out.push(format!("{} gw {}", f[0], f[2]));
+            ifaces.push(f[0].to_string());
+        }
+    }
+    // IPv6: назначение ::/0, шлюз — 5-е поле, интерфейс — последнее.
+    for l in std::fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default().lines() {
+        let f: Vec<&str> = l.split_whitespace().collect();
+        if f.len() == 10 && f[0].bytes().all(|b| b == b'0') && f[1] == "00" && f[9] != "lo" && f[9] != crate::xrayconf::TUN_NAME && f[4].bytes().any(|b| b != b'0') {
+            out.push(format!("{} gw6 {}", f[9], f[4]));
+            ifaces.push(f[9].to_string());
+        }
+    }
+    unsafe {
+        let mut ifa: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifa) == 0 {
+            let mut p = ifa;
+            while let Some(i) = p.as_ref() {
+                p = i.ifa_next;
+                if i.ifa_addr.is_null() {
+                    continue;
+                }
+                let name = std::ffi::CStr::from_ptr(i.ifa_name).to_string_lossy().to_string();
+                if !ifaces.contains(&name) {
+                    continue;
+                }
+                let ip: std::net::IpAddr = match (*i.ifa_addr).sa_family as i32 {
+                    libc::AF_INET => std::net::Ipv4Addr::from(u32::from_be((*(i.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr)).into(),
+                    libc::AF_INET6 => {
+                        let a = std::net::Ipv6Addr::from((*(i.ifa_addr as *const libc::sockaddr_in6)).sin6_addr.s6_addr);
+                        if (a.segments()[0] & 0xffc0) == 0xfe80 {
+                            continue;
+                        }
+                        a.into()
+                    }
+                    _ => continue,
+                };
+                out.push(format!("{name} {ip}"));
+            }
+            libc::freeifaddrs(ifa);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Сколько компьютер проспал с загрузки: `CLOCK_BOOTTIME` идёт и во сне, `CLOCK_MONOTONIC` — нет.
+fn slept_total() -> std::time::Duration {
+    let now = |c| unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(c, &mut t);
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
+    now(libc::CLOCK_BOOTTIME).saturating_sub(now(libc::CLOCK_MONOTONIC))
+}
+
+/// Слежение за сетью без опросов: ядро присылает изменения интерфейсов и адресов (netlink), поток спит в `recv`.
+/// `on_event(slept)`: `slept` — с прошлого события компьютер спал (после сна сеть всегда шевелится — так узнаём и про
+/// сон, без отдельного слежения).
+pub fn watch_network(on_event: fn(bool)) {
+    std::thread::spawn(move || unsafe {
+        let fd = libc::socket(libc::AF_NETLINK, libc::SOCK_RAW | libc::SOCK_CLOEXEC, libc::NETLINK_ROUTE);
+        if fd < 0 {
+            return;
+        }
+        let mut sa: libc::sockaddr_nl = std::mem::zeroed();
+        sa.nl_family = libc::AF_NETLINK as u16;
+        sa.nl_groups = (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR) as u32;
+        if libc::bind(fd, &sa as *const libc::sockaddr_nl as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_nl>() as u32) < 0 {
+            libc::close(fd);
+            return;
+        }
+        let mut buf = vec![0u8; 32 * 1024];
+        let mut slept = slept_total();
+        loop {
+            let n = libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0);
+            if n < 0 {
+                let e = std::io::Error::last_os_error().raw_os_error();
+                // Прерван или очередь событий переполнилась (их было много) — всё равно «что-то изменилось».
+                if e != Some(libc::EINTR) && e != Some(libc::ENOBUFS) {
+                    break;
+                }
+            }
+            let now = slept_total();
+            let woke = now.saturating_sub(slept) > std::time::Duration::from_secs(5);
+            slept = now;
+            on_event(woke);
+        }
+        libc::close(fd);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,3 +738,4 @@ mod tests {
         assert_eq!(&c[2..3], ":");
     }
 }
+

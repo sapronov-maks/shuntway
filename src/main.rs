@@ -80,6 +80,10 @@ enum Ctx {
     GroupSettings(String),
     Import(std::path::PathBuf),
     FirewallOn,
+    /// «Режим экономии»: включить (с вопросом, что перестанет).
+    EcoOn,
+    /// Сервер (или «Авто» раздела) пропал из подписки, а на нём правила: что с ними делать.
+    Gone(String),
     /// Linux: согласие поставить системный помощник; что делать после — `HELPER_THEN`.
     #[cfg(target_os = "linux")]
     Helper,
@@ -123,6 +127,64 @@ struct Ui {
     /// «Прежняя версия» Xray для окна: (текущая версия, на которой посчитано; прежняя). Папка версий читается
     /// заново, только когда сменилась текущая или после обновления (`engine::take_xray_dirs_changed`), а не при каждом обновлении окна.
     xray_previous: Option<(Option<String>, String)>,
+    /// «Режим экономии» при прошлом обновлении окна: выключился не кнопкой — сказать, что его выключило.
+    prev_eco: Option<bool>,
+    /// Пропавшее из подписки, о чём уже спросили в этом окне (не спрашивать снова до щелчка по серверу).
+    gone_asked: HashSet<String>,
+    /// Отсортированные таблицы: строка в окне → номер в настройках («ports», «programs», «sites»).
+    order: std::collections::HashMap<&'static str, Vec<usize>>,
+}
+
+/// Номер строки таблицы в окне → номер в настройках (таблица может быть отсортирована).
+fn row_index(table: &str, i: i32) -> i32 {
+    UI.with(|u| u.borrow().order.get(table).and_then(|o| o.get(i as usize)).map(|&x| x as i32).unwrap_or(i))
+}
+
+/// Отсортировать строки таблицы по `View::sort` и запомнить, какая строка окна — какая в настройках.
+fn sorted_rows<T>(a: &App, table: &'static str, rows: Vec<T>, key: impl Fn(&T, &str) -> Option<SortKey>) -> Vec<T> {
+    let sort = a.s.view.sort.get(table).cloned().unwrap_or_default();
+    let mut rows: Vec<(usize, T)> = rows.into_iter().enumerate().collect();
+    sort_rows(&mut rows, &sort, |(_, r), c| key(r, c));
+    UI.with(|u| u.borrow_mut().order.insert(table, rows.iter().map(|(i, _)| *i).collect()));
+    rows.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Отклик из строки таблицы «Выходы»: только у отвечающих («123 мс»).
+fn ping_key(r: &ProxyRow) -> Option<SortKey> {
+    if r.state != 1 {
+        return None;
+    }
+    r.ping.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u128>().ok().map(SortKey::Num)
+}
+
+/// Строки «Выходов» по колонке; «Авто» — всегда сверху.
+fn sort_exits(a: &App, rows: &mut [ProxyRow]) {
+    let sort = a.s.view.sort.get("exits").cloned().unwrap_or_default();
+    sort_rows(rows, &sort, |r, c| {
+        if r.kind == 1 {
+            return Some(SortKey::Num(0));
+        }
+        match c {
+            "addr" => SortKey::text(&r.addr),
+            "used" => SortKey::text(&r.used_by),
+            "ip" => SortKey::ip(&r.exit_ip),
+            "type" => SortKey::text(&r.r#type),
+            "country" => SortKey::text(&r.country),
+            "ping" => ping_key(r),
+            "port" => r.port.rsplit(':').next().and_then(|x| x.parse::<u128>().ok()).map(SortKey::Num),
+            _ => None,
+        }
+    });
+    // «Авто» — сверху при любом направлении: по убыванию его ключ 0 ушёл бы вниз среди чисел.
+    if sort.starts_with('-') {
+        let autos: Vec<ProxyRow> = rows.iter().filter(|r| r.kind == 1).cloned().collect();
+        if !autos.is_empty() {
+            let rest: Vec<ProxyRow> = rows.iter().filter(|r| r.kind != 1).cloned().collect();
+            for (slot, r) in rows.iter_mut().zip(autos.into_iter().chain(rest)) {
+                *slot = r;
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -513,7 +575,29 @@ fn refresh() {
         return;
     };
     update_tray(&a);
+    let on = a.s.eco_on();
+    let eco_broken = UI.with(|u| u.borrow_mut().prev_eco.replace(on)) == Some(true) && !on;
+    let reason = if eco_broken { a.s.eco_break() } else { None };
+    // Пропало из подписки, а на нём правила — спросить (один раз за окно; потом — щелчком по серому серверу).
+    let gone = UI.with(|u| {
+        let u = u.borrow();
+        a.s.gone_used().into_iter().find(|id| !u.gone_asked.contains(id))
+    });
     with_win(|w| fill(w, &a));
+    drop(a);
+    if let Some(id) = gone {
+        let free = WIN.with(|w| w.borrow().as_ref().is_some_and(|w| w.get_dialog() == 0));
+        if free {
+            UI.with(|u| u.borrow_mut().gone_asked.insert(id.clone()));
+            open_gone(&id);
+        }
+    }
+    // Экономию выключило действие (включили «Авто», срок подписки…) — к сообщению действия добавить, что с ней.
+    if let Some(reason) = reason {
+        let text = tf!("Economy mode off: {reason}", "Режим экономии выключен: {reason}");
+        let cur = WIN.with(|w| w.borrow().as_ref().map(|w| w.get_message().to_string())).unwrap_or_default();
+        show_message(if cur.is_empty() { text } else { format!("{cur}. {text}") }, false);
+    }
 }
 
 fn proxy_state(p: &Proxy) -> i32 {
@@ -996,6 +1080,8 @@ fn fill(w: &AppWindow, a: &App) {
                 })
                 .map(|(r, _)| r)
                 .collect();
+            let mut rows = rows;
+            sort_exits(a, &mut rows);
             sync_rows(w.get_proxies(), rows, |m| w.set_proxies(m));
         } else {
         w.set_group_is_assigned(false);
@@ -1092,6 +1178,7 @@ fn fill(w: &AppWindow, a: &App) {
                     Some(row)
                 }),
         );
+        sort_exits(a, &mut rows);
         sync_rows(w.get_proxies(), rows, |m| w.set_proxies(m));
     } else {
         w.set_current_group_id(ss(""));
@@ -1131,6 +1218,11 @@ fn fill(w: &AppWindow, a: &App) {
             ProgramRow { letter: ss(letter), name: ss(&p.name), path: ss(path), target: ss(t), target_hint: ss(h), launch: p.launch.is_some() }
         })
         .collect();
+    let progs = sorted_rows(a, "programs", progs, |r, c| match c {
+        "app" => SortKey::text(&r.name),
+        "via" => SortKey::text(&r.target),
+        _ => None,
+    });
     sync_rows(w.get_programs(), progs, |m| w.set_programs(m));
     // Программы с ярлыком работают в любом режиме (как порты) — предупреждение только про перехват.
     w.set_programs_note(ss(if a.s.mode.uses_rules() || a.s.intercepted().next().is_none() {
@@ -1155,6 +1247,11 @@ fn fill(w: &AppWindow, a: &App) {
             SiteRow { domain: ss(&x.domain), extra: ss(extra), target: ss(t), target_hint: ss(h) }
         })
         .collect();
+    let sites = sorted_rows(a, "sites", sites, |r, c| match c {
+        "domain" => SortKey::text(&r.domain),
+        "via" => SortKey::text(&r.target),
+        _ => None,
+    });
     sync_rows(w.get_sites(), sites, |m| w.set_sites(m));
     w.set_dns_bypass_block(a.s.block_dns_bypass);
     w.set_sites_note(ss(if a.s.mode.uses_sites() {
@@ -1190,9 +1287,25 @@ fn fill(w: &AppWindow, a: &App) {
             }
         })
         .collect();
+    let ports = sorted_rows(a, "ports", ports, |r, c| match c {
+        "addr" => Some(SortKey::Num(r.port as u128)),
+        "name" => SortKey::text(&r.name),
+        "proxy" => SortKey::text(&r.proxy),
+        "group" => SortKey::text(&r.group),
+        "ip" => SortKey::ip(&r.exit_ip),
+        "country" => SortKey::text(&r.country),
+        _ => None,
+    });
     sync_rows(w.get_ports(), ports, |m| w.set_ports(m));
+    let sort = |t: &str| ss(a.s.view.sort.get(t).cloned().unwrap_or_default());
+    w.set_sort_exits(sort("exits"));
+    w.set_sort_ports(sort("ports"));
+    w.set_sort_programs(sort("programs"));
+    w.set_sort_sites(sort("sites"));
 
     // Общие
+    w.set_eco(a.s.eco_on());
+    w.set_update_check(a.s.update_check);
     w.set_autostart(a.s.start.autostart);
     w.set_firewall(a.s.firewall);
     w.set_on_start(if a.s.start.on_start == OnStart::Enable { 0 } else { 1 });
@@ -1267,7 +1380,7 @@ fn fill_log(w: &AppWindow, a: &App) {
 fn update_tray(a: &App) {
     let state = if !a.s.enabled { "off" } else if a.failure.is_some() || !a.busy.is_empty() { "bad" } else { "ok" };
     let upd = engine::update_available(a);
-    let key = format!("{state}|{:?}|{}|{:?}|{}|{}|{upd}", a.s.mode, a.s.enabled, a.failure, a.s.firewall, shuntway::i18n::ru());
+    let key = format!("{state}|{:?}|{}|{:?}|{}|{}|{upd}|{:?}", a.s.mode, a.s.enabled, a.failure, a.s.firewall, shuntway::i18n::ru(), tray_autos(a));
     let changed = TRAY_KEY.with(|k| {
         let mut k = k.borrow_mut();
         if *k == key { false } else { *k = key; true }
@@ -1317,6 +1430,13 @@ fn tray_menu(a: &App) -> tray_icon::menu::Menu {
     for (i, mode) in Mode::ALL.iter().enumerate() {
         let _ = m.append(&CheckMenuItem::with_id(format!("mode:{i}"), mode.title(), true, a.s.mode == *mode, None));
     }
+    let autos = tray_autos(a);
+    if !autos.is_empty() {
+        let _ = m.append(&PredefinedMenuItem::separator());
+        for (id, label) in autos {
+            let _ = m.append(&MenuItem::with_id(id, label, true, None));
+        }
+    }
     let _ = m.append(&PredefinedMenuItem::separator());
     let _ = m.append(&MenuItem::with_id("quit", t!("Quit", "Выход"), true, None));
     m
@@ -1330,7 +1450,34 @@ fn on_tray_event(ev: tray_icon::TrayIconEvent) {
     }
 }
 
+/// Пункты трея «Сменить сервер» — по одному на каждое где-то выбранное «Авто»: (id пункта, подпись).
+fn tray_autos(a: &App) -> Vec<(String, String)> {
+    let autos = a.s.used_autos();
+    autos
+        .iter()
+        .map(|g| {
+            let label = if autos.len() == 1 { t!("Change Auto server", "Сменить сервер «Авто»").to_string() } else { tf!("Change server: Auto \"{}\"", "Сменить сервер: Авто «{}»", g.name) };
+            (format!("auto-next:{}", g.id), label)
+        })
+        .collect()
+}
+
 fn on_menu_event(id: &str) {
+    if let Some(gid) = id.strip_prefix("auto-next:") {
+        let gid = gid.to_string();
+        // Перезапуск Xray — в фоне: окно и трей не ждут.
+        std::thread::spawn(move || {
+            let (msg, bad) = match engine::auto_next(&gid) {
+                Ok(m) => (m, false),
+                Err(e) => (e, true),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                show_message(msg, bad);
+                refresh();
+            });
+        });
+        return;
+    }
     match id {
         "open" => show_window(),
         "quit" => {
@@ -2075,6 +2222,7 @@ fn open_sub_settings(sub_id: &str) {
         w.set_se_every(every_idx);
         w.set_se_via_labels(model(via_labels));
         w.set_se_via_index(via_index);
+        w.set_se_check_after(sub.check_after);
         w.set_se_error(ss(""));
         w.set_dialog(9);
     });
@@ -2186,6 +2334,58 @@ fn selected_exit(w: &AppWindow, a: &App) -> Option<String> {
     let sel = sel.as_str();
     let live = !sel.is_empty() && (a.s.proxy(sel).is_some_and(|p| !p.gone) || a.s.auto_group(sel).is_some());
     (live && a.s.vpn.as_deref() != Some(sel)).then(|| sel.to_string())
+}
+
+/// Окно «пропал из подписки»: что через него идёт и что с этим делать.
+fn open_gone(id: &str) {
+    let (title, text, auto, auto_note) = {
+        let a = app();
+        let places = a.places(id).join(", ");
+        let places = if places.is_empty() { t!("nothing", "ничего").to_string() } else { places };
+        let sub_of = |g: Option<&Group>| g.and_then(|g| a.s.subs.iter().find(|x| x.id == g.sub)).map(sub_title).unwrap_or_default();
+        if let Some(gid) = id.strip_prefix(subscription::AUTO_PREFIX) {
+            let g = a.s.groups.iter().find(|g| g.id == gid);
+            let name = g.map(|g| g.name.clone()).unwrap_or_default();
+            let sub = sub_of(g);
+            (
+                tf!("Section \"{name}\" is gone from the subscription", "Раздел «{name}» пропал из подписки"),
+                tf!(
+                    "Section \"{name}\" is no longer in subscription \"{sub}\". Via its \"Auto\": {places}. Until you decide, nothing goes through it (blocked) and nothing goes direct.",
+                    "Раздела «{name}» больше нет в подписке «{sub}». Через его «Авто»: {places}. Пока не решите, через него ничего не идёт (блок), напрямую — тоже."
+                ),
+                String::new(),
+                String::new(),
+            )
+        } else {
+            let label = a.proxy_label(id).unwrap_or_default();
+            let g = a.s.group_of(id);
+            let sub = sub_of(g);
+            let (auto, note) = match g.filter(|g| g.proxies.iter().any(|p| !p.gone)) {
+                Some(g) => (
+                    tf!("To \"Auto\" of section \"{}\"", "На «Авто» раздела «{}»", g.name),
+                    if g.auto { t!("the best server of the section", "лучший сервер раздела") } else { t!("turns \"Auto\" on in the section", "включит «Авто» в разделе") }.to_string(),
+                ),
+                None => (String::new(), String::new()),
+            };
+            (
+                tf!("\"{label}\" is gone from the subscription", "«{label}» пропал из подписки"),
+                tf!(
+                    "It is no longer in subscription \"{sub}\". Via it: {places}. Until you decide, the rules stay on it (grey, \"gone from subscription\"), and it most likely no longer works.",
+                    "Его больше нет в подписке «{sub}». Через него: {places}. Пока не решите, правила остаются на нём (серый, «нет в подписке»), а он, скорее всего, уже не работает."
+                ),
+                auto,
+                note,
+            )
+        }
+    };
+    set_ctx(Ctx::Gone(id.to_string()));
+    with_win(|w| {
+        w.set_gone_title(ss(title));
+        w.set_gone_text(ss(text));
+        w.set_gone_auto(ss(auto));
+        w.set_gone_auto_note(ss(auto_note));
+        w.set_dialog(11);
+    });
 }
 
 fn open_confirm(text: String, c: Ctx) {
@@ -2301,6 +2501,40 @@ fn build_window() -> AppWindow {
         true
     });
     w.on_set_dns_bypass_block(|on| act(move |a| a.set_block_dns_bypass(on)));
+    w.on_gone_to_auto(|| {
+        if let Ctx::Gone(id) = ctx() {
+            run_bg_after(move |a| a.resolve_gone(&id, true), true, engine::wake);
+        }
+    });
+    w.on_gone_none(|| {
+        if let Ctx::Gone(id) = ctx() {
+            run_bg_after(move |a| a.resolve_gone(&id, false), true, engine::wake);
+        }
+    });
+    w.on_gone_other(|| {
+        if let Ctx::Gone(id) = ctx() {
+            let label = app().proxy_label(&id).unwrap_or_default();
+            open_pick(&tf!("Instead of \"{label}\"", "Вместо «{label}»"), "", false, false, String::new(), Ctx::Replace(id));
+        }
+    });
+    w.on_eco_set(|on| {
+        if on {
+            open_confirm(
+                t!(
+                    "Economy mode: Shuntway stops doing anything by itself. Subscriptions update only with the button, \"Auto\" turns off everywhere (where it is selected, the server it is on now stays), the new version is checked only with the button, connections are not captured. Turn it off — everything is back as before.",
+                    "Режим экономии: Shuntway перестаёт что-либо делать сама. Подписки обновляются только кнопкой, «Авто» выключается везде (где оно выбрано, остаётся сервер, на котором оно сейчас), новая версия ищется только кнопкой, подключения не отлавливаются. Выключите — всё вернётся как было.",
+                )
+                .into(),
+                Ctx::EcoOn,
+            );
+            with_win(|w| w.set_confirm_ok_text(ss(t!("Turn on", "Включить"))));
+        } else {
+            // Выключение кнопкой — не «нарушение»: своё сообщение, без «выключен: …».
+            UI.with(|u| u.borrow_mut().prev_eco = Some(false));
+            run_bg_after(|a| a.set_eco(false), false, engine::wake);
+        }
+    });
+    w.on_update_check_set(|on| run_bg_after(move |a| a.set_update_check(on).map(|_| String::new()), false, engine::wake));
     w.on_set_enabled(|on| {
         UI.with(|u| u.borrow_mut().pending_mode = None);
         if !on {
@@ -2421,6 +2655,17 @@ fn build_window() -> AppWindow {
         }
     });
     w.on_copy_value(|t| copy(t.to_string()));
+    w.on_sort_by(|table, col| {
+        {
+            let mut a = app();
+            let mut v = a.s.view.clone();
+            v.sort_click(table.as_str(), col.as_str());
+            if let Err(e) = a.set_view(v) {
+                a.log.push(e);
+            }
+        }
+        refresh();
+    });
     w.on_col_saved(|key, px| {
         let mut a = app();
         let mut v = a.s.view.clone();
@@ -2616,6 +2861,11 @@ fn build_window() -> AppWindow {
         refresh();
     });
     w.on_select_proxy(|id| {
+        // Серый «нет в подписке» с правилами — спросить, что с ними делать.
+        if app().s.gone_used().iter().any(|x| x == id.as_str()) {
+            open_gone(id.as_str());
+            return;
+        }
         with_win(|w| w.set_selected_proxy(id));
         let a = app();
         with_win(|w| update_switch_ui(w, &a));
@@ -2623,7 +2873,14 @@ fn build_window() -> AppWindow {
     w.on_check_proxy(|id| check_one(id.to_string()));
     w.on_proxy_check(|id| check_one(id.to_string()));
     w.on_check_all(|| {
-        if let Some(gid) = current_group_id() {
+        // «Назначенные» — свои серверы, а «Авто» среди них — своей группой (не первая группа списка).
+        if win_get(|w| w.get_current_group_id() == ASSIGNED_ID) {
+            std::thread::spawn(|| {
+                if let Some(msg) = engine::check_assigned() {
+                    let _ = slint::invoke_from_event_loop(move || show_message(msg, false));
+                }
+            });
+        } else if let Some(gid) = current_group_id() {
             check_group_ui(gid, false, true);
         }
     });
@@ -3017,6 +3274,7 @@ fn build_window() -> AppWindow {
             _ => subscription::Every::Provider,
         };
         sub.via_port = UI.with(|u| u.borrow().se_via_ports.get(via_idx.max(0) as usize).copied().unwrap_or(0));
+        sub.check_after = win_get(|w| w.get_se_check_after());
         let refetch = match app().set_subscription(sub) {
             Ok(r) => r,
             Err(e) => {
@@ -3083,9 +3341,11 @@ fn build_window() -> AppWindow {
         }
         Ctx::DeleteProxy(id) => run_bg_after(move |a| a.remove_proxies(&[id]), true, engine::wake),
         Ctx::Import(path) => run_bg_after(move |a| a.import(&path), true, || {
+            engine::fetch_new_subscriptions();
             engine::wake();
             engine::wake();
         }),
+        Ctx::EcoOn => run_bg_after(|a| a.set_eco(true), true, engine::wake),
         Ctx::FirewallOn => {
             close_dialog();
             with_helper(true, || act(|a| a.set_firewall(true)));
@@ -3229,12 +3489,17 @@ fn build_window() -> AppWindow {
 
     // Программы
     w.on_add_program(|| with_win(|w| open_program_dialog(w, None)));
-    w.on_program_edit(|i| with_win(|w| open_program_dialog(w, Some(i as usize))));
+    w.on_program_edit(|i| {
+        let i = row_index("programs", i);
+        with_win(|w| open_program_dialog(w, Some(i as usize)))
+    });
     w.on_program_change(|i| {
+        let i = row_index("programs", i);
         let key = app().s.programs.get(i as usize).map(|p| target_key(&p.target)).unwrap_or_default();
         open_pick(t!("Via", "Через"), "", true, true, key, Ctx::PickProgram(i as usize));
     });
     w.on_program_open_folder(|i| {
+        let i = row_index("programs", i);
         let dir = app().s.programs.get(i as usize).map(|p| {
             if p.root.is_empty() {
                 p.files.first().and_then(|f| std::path::Path::new(f).parent().map(|d| d.to_string_lossy().to_string())).unwrap_or_default()
@@ -3249,7 +3514,10 @@ fn build_window() -> AppWindow {
             open_external(&d);
         }
     });
-    w.on_program_delete(|i| run_bg_after(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into()), false, engine::wake));
+    w.on_program_delete(|i| {
+        let i = row_index("programs", i);
+        run_bg_after(move |a| a.remove_program(i as usize).map(|_| t!("App deleted", "Программа удалена").into()), false, engine::wake)
+    });
     w.on_proc_search_edited(|t| {
         UI.with(|u| {
             let mut u = u.borrow_mut();
@@ -3342,7 +3610,10 @@ fn build_window() -> AppWindow {
     });
     #[cfg(windows)]
     w.on_pick_window(start_pick_window);
-    w.on_program_shortcut(|i| run_bg_after(move |a| a.recreate_shortcut(i as usize), false, || {}));
+    w.on_program_shortcut(|i| {
+        let i = row_index("programs", i);
+        run_bg_after(move |a| a.recreate_shortcut(i as usize), false, || {})
+    });
     w.on_target_changed(|key| {
         // Отложенно: выбор меняется и из кода, пока заняты настройки или состояние окна.
         let key = key.to_string();
@@ -3403,6 +3674,7 @@ fn build_window() -> AppWindow {
         });
     });
     w.on_site_edit(|i| {
+        let i = row_index("sites", i);
         let Some(x) = app().s.sites.get(i as usize).cloned() else { return };
         set_ctx(Ctx::Site { edit: Some(i as usize) });
         with_win(|w| {
@@ -3415,10 +3687,14 @@ fn build_window() -> AppWindow {
         });
     });
     w.on_site_change(|i| {
+        let i = row_index("sites", i);
         let key = app().s.sites.get(i as usize).map(|x| target_key(&x.target)).unwrap_or_default();
         open_pick(t!("Via", "Через"), "", true, true, key, Ctx::PickSite(i as usize));
     });
-    w.on_site_delete(|i| run_bg_after(move |a| a.remove_site(i as usize).map(|_| t!("Site deleted", "Сайт удалён").into()), false, engine::wake));
+    w.on_site_delete(|i| {
+        let i = row_index("sites", i);
+        run_bg_after(move |a| a.remove_site(i as usize).map(|_| t!("Site deleted", "Сайт удалён").into()), false, engine::wake)
+    });
     w.on_site_ok(|| {
         let Ctx::Site { edit } = ctx() else { return };
         let (d, e, key) = win_get(|w| (w.get_site_domain().to_string(), w.get_site_extra().to_string(), w.get_target_key().to_string()));
@@ -3433,11 +3709,13 @@ fn build_window() -> AppWindow {
     // Порты
     w.on_add_port(|| open_port_dialog(t!("New port", "Новый порт").into(), None, String::new()));
     w.on_port_edit(|i| {
+        let i = row_index("ports", i);
         let Some(p) = app().s.ports.get(i as usize).cloned() else { return };
         let key = target_key(&p.target);
         open_port_dialog(tf!("Port {}", "Порт {}", p.port), Some(&p), key);
     });
     w.on_port_change_proxy(|i| {
+        let i = row_index("ports", i);
         let Some(p) = app().s.ports.get(i as usize).cloned() else { return };
         open_pick(
             &tf!("Proxy for port {}", "Прокси для порта {}", p.port),
@@ -3449,6 +3727,7 @@ fn build_window() -> AppWindow {
         );
     });
     w.on_port_check(|i| {
+        let i = row_index("ports", i);
         let info = {
             let a = app();
             a.s.ports.get(i as usize).map(|p| (p.port, a.s.enabled, a.failure.is_some()))
@@ -3475,12 +3754,14 @@ fn build_window() -> AppWindow {
         });
     });
     w.on_port_copy(|i| {
+        let i = row_index("ports", i);
         let addr = app().s.ports.get(i as usize).map(|p| format!("{}:{}", if p.listen == "0.0.0.0" { "127.0.0.1" } else { p.listen.as_str() }, p.port));
         if let Some(a) = addr {
             copy(a);
         }
     });
     w.on_port_delete(|i| {
+        let i = row_index("ports", i);
         let Some(n) = app().s.ports.get(i as usize).map(|p| p.port) else { return };
         run_bg_after(move |a| a.remove_port(n), false, engine::wake);
     });
@@ -3861,6 +4142,12 @@ fn on_request(req: serde_json::Value) -> serde_json::Value {
     if req["cmd"] == "shot" && offscreen() {
         if let Some(path) = req["path"].as_str().map(String::from) {
             let _ = slint::invoke_from_event_loop(move || with_win(|w| save_snapshot(w, &path)));
+        }
+    }
+    // Только в тестовом режиме: пункт меню трея по id (у тестового окна трея нет).
+    if req["cmd"] == "menu" && offscreen() {
+        if let Some(id) = req["id"].as_str().map(String::from) {
+            let _ = slint::invoke_from_event_loop(move || on_menu_event(&id));
         }
     }
     // Тестовый режим: журнал (Shuntway и Xray) — в файл, для разбора проверок.

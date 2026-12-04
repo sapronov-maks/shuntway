@@ -133,8 +133,19 @@ pub struct Settings {
     /// `core::CONN_LINES` в памяти. Не сохраняется: после запуска всегда выключено.
     #[serde(skip)]
     pub capture: bool,
+    /// Искать новую версию раз в сутки (выключено — только кнопкой «Проверить обновления»).
+    #[serde(default = "yes")]
+    pub update_check: bool,
+    /// «Экономия»: что было до неё (вернуть при выключении кнопкой). Сама экономия — не режим, а положение
+    /// настроек (`eco_break`); это поле есть, только пока экономия включена кнопкой и её никто не нарушил.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eco: Option<EcoBack>,
     #[serde(skip)]
     pub dns_up: std::collections::BTreeMap<String, u16>,
+    /// Входы проверки «Авто» (группа → порт на 127.0.0.1, `xrayconf::probe_tag`): проверка текущего сервера через
+    /// рабочий Xray и тот же выход, что у трафика «Авто» (смена сети, выход из сна). Только на время работы.
+    #[serde(skip)]
+    pub probe_ports: std::collections::BTreeMap<String, u16>,
     #[serde(skip)]
     pub site_ips: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
@@ -155,6 +166,103 @@ pub struct View {
     /// Ширины колонок таблиц, заданные мышью: «ports.addr» → пикселей.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cols: std::collections::BTreeMap<String, u32>,
+    /// Сортировка таблиц: таблица («exits», «ports», «programs», «sites») → колонка («ping» — по возрастанию,
+    /// «-ping» — по убыванию). Нет — обычный порядок.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub sort: std::collections::BTreeMap<String, String>,
+}
+
+impl View {
+    /// Щелчок по заголовку колонки: по возрастанию → по убыванию → обычный порядок.
+    pub fn sort_click(&mut self, table: &str, col: &str) {
+        let next = match self.sort.get(table).map(String::as_str) {
+            Some(c) if c == col => Some(format!("-{col}")),
+            Some(c) if c.strip_prefix('-') == Some(col) => None,
+            _ => Some(col.to_string()),
+        };
+        match next {
+            Some(v) => self.sort.insert(table.to_string(), v),
+            None => self.sort.remove(table),
+        };
+    }
+}
+
+/// Значение ячейки для сортировки: число (порт, отклик, IPv4) или текст; `None` — пусто (всегда внизу).
+#[derive(PartialEq, PartialOrd, Debug, Clone)]
+pub enum SortKey {
+    Num(u128),
+    Text(String),
+}
+
+impl SortKey {
+    pub fn text(s: &str) -> Option<SortKey> {
+        let s = s.trim();
+        (!s.is_empty()).then(|| SortKey::Text(s.to_lowercase()))
+    }
+
+    /// Адрес: IP — по числу (IPv4 раньше IPv6), иначе — текстом.
+    pub fn ip(s: &str) -> Option<SortKey> {
+        match s.trim().parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V4(v)) => Some(SortKey::Num(u32::from(v) as u128)),
+            Ok(std::net::IpAddr::V6(v)) => Some(SortKey::Num((1u128 << 64).saturating_add(u128::from(v) >> 64))),
+            Err(_) => SortKey::text(s),
+        }
+    }
+}
+
+/// Отсортировать строки по колонке (`sort` — как в `View::sort`): `key` даёт значение ячейки. Пустые — внизу при любом
+/// направлении; равные — в обычном порядке.
+pub fn sort_rows<T>(rows: &mut [T], sort: &str, key: impl Fn(&T, &str) -> Option<SortKey>) {
+    let (col, desc) = match sort.strip_prefix('-') {
+        Some(c) => (c, true),
+        None => (sort, false),
+    };
+    if col.is_empty() {
+        return;
+    }
+    rows.sort_by(|a, b| match (key(a, col), key(b, col)) {
+        (Some(x), Some(y)) => {
+            let o = x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal);
+            if desc { o.reverse() } else { o }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+}
+
+/// Что было до «Экономии».
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct EcoBack {
+    /// Срок обновления подписок: id → как было.
+    pub subs: std::collections::BTreeMap<String, crate::subscription::Every>,
+    /// Группы, у которых было «Авто».
+    pub autos: Vec<String>,
+    /// Где был выбран «Авто» и какой сервер встал вместо него.
+    pub moved: Vec<EcoMoved>,
+    pub update_check: bool,
+}
+
+/// Место, где «Авто» заменён сервером на время экономии.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct EcoMoved {
+    pub place: EcoPlace,
+    /// Выход «Авто» (`auto-<группа>`).
+    pub auto: String,
+    /// Сервер, вставший вместо него.
+    pub server: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum EcoPlace {
+    Vpn,
+    Port(u16),
+    /// Программа (по названию).
+    Program(String),
+    /// Сайт (по основному домену).
+    Site(String),
 }
 
 impl View {
@@ -187,6 +295,10 @@ pub struct Group {
     /// Настройки и состояние автовыбора.
     #[serde(skip_serializing_if = "AutoSettings::is_default")]
     pub autosel: AutoSettings,
+    /// Копия настроек: группа подписки без серверов (их скачают заново), свои названия серверов — здесь, по id
+    /// (id сервера подписки постоянный). Обновление подписки накладывает их и очищает.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub names: std::collections::BTreeMap<String, String>,
 }
 
 /// Автовыбор группы. Проверяется вся группа или ничего; в фоне — только пока «Авто» группы где-то выбран.
@@ -606,6 +718,7 @@ impl Settings {
             ports: vec![],
             api_port: 18180,
             block_dns_bypass: true,
+            update_check: true,
             ..Default::default()
         }
     }
@@ -629,6 +742,25 @@ impl Settings {
             s.api_port = 18180;
         }
         Ok(s)
+    }
+
+    /// Для копии настроек (как на телефоне): серверы подписок не пишутся — после загрузки подписки скачаются
+    /// заново; свои названия — в `Group::names`. Остаются только пропавшие из подписки с правилами (их больше не
+    /// скачать). Срок подписки сброшен — загруженная копия обновит её сразу.
+    pub fn for_export(&self) -> Settings {
+        let mut s = self.clone();
+        for g in s.groups.iter_mut().filter(|g| !g.sub.is_empty()) {
+            for p in g.proxies.iter().filter(|p| !p.gone && !p.name.is_empty()) {
+                g.names.insert(p.id.clone(), p.name.clone());
+            }
+            g.proxies.retain(|p| p.gone);
+        }
+        for sub in &mut s.subs {
+            sub.updated = 0;
+            sub.tried = 0;
+            sub.error.clear();
+        }
+        s
     }
 
     pub fn proxies(&self) -> impl Iterator<Item = &Proxy> {
@@ -832,6 +964,56 @@ impl Settings {
         (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap()
     }
 
+    /// На что есть правила (порты, программы, сайты, выход VPN) — id прокси и «Авто», в любом режиме.
+    pub fn referenced(&self) -> std::collections::HashSet<String> {
+        let mut out: std::collections::HashSet<String> = self
+            .ports
+            .iter()
+            .map(|p| &p.target)
+            .chain(self.programs.iter().map(|p| &p.target))
+            .chain(self.sites.iter().map(|p| &p.target))
+            .filter_map(|t| match t {
+                Target::Proxy(id) => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        out.extend(self.vpn.clone());
+        out
+    }
+
+    /// Пропавшее из подписки, на что есть правила: серверы «нет в подписке» и «Авто» пропавших разделов — окно
+    /// спрашивает, что с ними делать.
+    pub fn gone_used(&self) -> Vec<String> {
+        let refs = self.referenced();
+        let mut out = Vec::new();
+        for g in self.groups.iter().filter(|g| !g.sub.is_empty() && !self.sub_pending(&g.sub)) {
+            let auto = crate::subscription::auto_id(&g.id);
+            if refs.contains(&auto) && g.proxies.iter().all(|p| p.gone) {
+                out.push(auto);
+            }
+            out.extend(g.proxies.iter().filter(|p| p.gone && refs.contains(&p.id)).map(|p| p.id.clone()));
+        }
+        out
+    }
+
+    /// Пропавшее, на что правил больше нет, — убрать: серверы «нет в подписке» и группы пропавших разделов.
+    pub fn drop_unused_gone(&mut self) {
+        let refs = self.referenced();
+        for g in self.groups.iter_mut().filter(|g| !g.sub.is_empty()) {
+            g.proxies.retain(|p| !p.gone || refs.contains(&p.id));
+        }
+        let pending: std::collections::HashSet<String> = self.subs.iter().filter(|x| x.updated == 0).map(|x| x.id.clone()).collect();
+        self.groups.retain(|g| {
+            g.sub.is_empty() || !g.proxies.is_empty() || pending.contains(&g.sub) || refs.contains(&crate::subscription::auto_id(&g.id))
+        });
+    }
+
+    /// Подписка ещё ни разу не скачана здесь (копия настроек без серверов): её группы пусты не потому, что серверы
+    /// пропали, — ждут скачивания.
+    pub fn sub_pending(&self, sub_id: &str) -> bool {
+        self.subs.iter().any(|x| x.id == sub_id && x.updated == 0)
+    }
+
     /// Сколько ссылок на прокси: (порты, программы, сайты, VPN) — для «Заменить везде на…».
     pub fn usage(&self, proxy_id: &str) -> (usize, usize, usize, bool) {
         let is = |t: &Target| matches!(t, Target::Proxy(id) if id == proxy_id);
@@ -855,6 +1037,109 @@ impl Settings {
         self.sites.iter_mut().for_each(|p| fix(&mut p.target));
         if self.vpn.as_deref() == Some(from) {
             self.vpn = Some(to.to_string());
+        }
+    }
+
+    // ── «Экономия»: всё, что Shuntway делает сама, — выключено. Не режим, а положение настроек: подписки только
+    // вручную, «Авто» нигде нет (где был выбран — стоит сервер, на котором он был), новая версия — только кнопкой,
+    // подключения не отлавливаются. Поменяли любое из этого — экономия выключена.
+
+    /// Что мешает экономии (для подсказки «экономия выключена: …»); `None` — экономия включена.
+    pub fn eco_break(&self) -> Option<String> {
+        use crate::subscription::Every;
+        if let Some(x) = self.subs.iter().find(|x| x.every != Every::Manual) {
+            return Some(tf!("scheduled update of subscription \"{}\"", "обновление подписки «{}» по сроку", crate::app::sub_title(x)));
+        }
+        if let Some(g) = self.groups.iter().find(|g| g.auto) {
+            return Some(tf!("\"Auto\" in group \"{}\"", "«Авто» у группы «{}»", g.name));
+        }
+        if self.update_check {
+            return Some(t!("daily check for a new version", "поиск новой версии раз в сутки").into());
+        }
+        if self.capture {
+            return Some(t!("connection capture in the log", "отлавливание подключений в журнале").into());
+        }
+        None
+    }
+
+    pub fn eco_on(&self) -> bool {
+        self.eco_break().is_none()
+    }
+
+    /// Включить экономию: «Авто» выключить везде (где выбран — встаёт сервер, на котором он сейчас), подписки —
+    /// вручную, поиск версии и отлавливание подключений — выкл. Что было — в `eco`.
+    pub fn with_eco(&self) -> Settings {
+        use crate::subscription::{auto_id, Every};
+        let mut s = self.clone();
+        let mut back = EcoBack { update_check: self.update_check, ..Default::default() };
+        for g in self.groups.iter().filter(|g| g.auto) {
+            back.autos.push(g.id.clone());
+            let auto = auto_id(&g.id);
+            let server = g.proxies.iter().find(|p| p.id == g.autosel.pick && !p.gone).or_else(|| g.auto_pick()).map(|p| p.id.clone());
+            let Some(server) = server else { continue };
+            let is = |t: &Target| matches!(t, Target::Proxy(id) if *id == auto);
+            let mut moved = |place: EcoPlace| back.moved.push(EcoMoved { place, auto: auto.clone(), server: server.clone() });
+            if s.vpn.as_deref() == Some(auto.as_str()) {
+                moved(EcoPlace::Vpn);
+            }
+            s.ports.iter().filter(|p| is(&p.target)).for_each(|p| moved(EcoPlace::Port(p.port)));
+            s.programs.iter().filter(|p| is(&p.target)).for_each(|p| moved(EcoPlace::Program(p.name.clone())));
+            s.sites.iter().filter(|p| is(&p.target)).for_each(|p| moved(EcoPlace::Site(p.domain.clone())));
+            s.replace_everywhere(&auto, &server);
+        }
+        for g in s.groups.iter_mut() {
+            g.auto = false;
+        }
+        for x in s.subs.iter_mut() {
+            back.subs.insert(x.id.clone(), x.every);
+            x.every = Every::Manual;
+        }
+        s.update_check = false;
+        s.capture = false;
+        s.eco = Some(back);
+        s
+    }
+
+    /// Выключить экономию кнопкой: вернуть, что было до неё (подписки, появившиеся позже, — как по умолчанию;
+    /// «Авто» — на места, где на его сервере ничего не меняли).
+    pub fn without_eco(&self) -> Settings {
+        let mut s = self.clone();
+        let back = s.eco.take().unwrap_or_default();
+        for x in s.subs.iter_mut() {
+            x.every = back.subs.get(&x.id).copied().unwrap_or_default();
+        }
+        for g in s.groups.iter_mut().filter(|g| back.autos.contains(&g.id)) {
+            g.auto = true;
+        }
+        for m in &back.moved {
+            if s.auto_group(&m.auto).is_none() {
+                continue;
+            }
+            let was = |t: &Target| matches!(t, Target::Proxy(id) if *id == m.server);
+            let to = Target::Proxy(m.auto.clone());
+            match &m.place {
+                EcoPlace::Vpn => {
+                    if s.vpn.as_deref() == Some(m.server.as_str()) {
+                        s.vpn = Some(m.auto.clone());
+                    }
+                }
+                EcoPlace::Port(n) => s.ports.iter_mut().filter(|p| p.port == *n && was(&p.target)).for_each(|p| p.target = to.clone()),
+                EcoPlace::Program(n) => s.programs.iter_mut().filter(|p| p.name == *n && was(&p.target)).for_each(|p| p.target = to.clone()),
+                EcoPlace::Site(d) => s.sites.iter_mut().filter(|p| p.domain == *d && was(&p.target)).for_each(|p| p.target = to.clone()),
+            }
+        }
+        s.update_check = back.update_check;
+        // Вернуть нечего (всё выключали по одному) — поиск версии как по умолчанию, чтобы галочка снялась.
+        if s.eco_on() {
+            s.update_check = true;
+        }
+        s
+    }
+
+    /// Экономию нарушили (что-то из её настроек поменяли не кнопкой) — прежнее забывается.
+    pub fn eco_forget_if_broken(&mut self) {
+        if self.eco.is_some() && !self.eco_on() {
+            self.eco = None;
         }
     }
 }
@@ -947,6 +1232,29 @@ mod tests {
         assert_eq!(s.out_tag(&Target::Port(18119)), "nl");
         assert_eq!(s.out_tag(&Target::Port(1)), BLOCK);
         assert_eq!(s.vpn_tag(), BLOCK);
+    }
+
+    #[test]
+    fn sort_click_and_rows() {
+        let mut v = View::default();
+        v.sort_click("exits", "ping");
+        assert_eq!(v.sort["exits"], "ping");
+        v.sort_click("exits", "ping");
+        assert_eq!(v.sort["exits"], "-ping");
+        v.sort_click("exits", "ping");
+        assert!(!v.sort.contains_key("exits"));
+        v.sort_click("exits", "ping");
+        v.sort_click("exits", "ip");
+        assert_eq!(v.sort["exits"], "ip");
+        let mut rows = vec![(None, "b"), (Some(300), "a"), (Some(40), "c"), (None, "d"), (Some(40), "e")];
+        let key = |r: &(Option<u128>, &str), _: &str| r.0.map(SortKey::Num);
+        sort_rows(&mut rows, "ping", key);
+        assert_eq!(rows.iter().map(|r| r.1).collect::<String>(), "ceabd", "быстрые сверху, равные — по порядку, пустые внизу");
+        sort_rows(&mut rows, "-ping", key);
+        assert_eq!(rows.iter().map(|r| r.1).collect::<String>(), "aceb d".replace(' ', ""), "по убыванию — пустые всё равно внизу");
+        let mut ips = vec!["203.0.113.10", "", "198.51.100.2", "203.0.113.9", "2001:db8::1"];
+        sort_rows(&mut ips, "ip", |r, _| SortKey::ip(r));
+        assert_eq!(ips, ["198.51.100.2", "203.0.113.9", "203.0.113.10", "2001:db8::1", ""]);
     }
 
     #[test]

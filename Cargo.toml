@@ -59,6 +59,7 @@ windows = { version = "0.58", features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Pipes",
+    "Win32_System_Power",
     "Win32_System_Threading",
     "Win32_System_JobObjects",
     "Win32_System_ProcessStatus",
@@ -88,3 +89,7 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Idle thread of `blocking` (via zbus: tray and window on Linux) woke up every 500 ms forever — see third_party/README.md.
+[patch.crates-io]
+blocking = { path = "third_party/blocking" }

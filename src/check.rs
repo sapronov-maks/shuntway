@@ -1,14 +1,16 @@
 //! Проверки: прокси напрямую (без Xray — работает и при выключенном приложении) и порты.
-//! Прокси: один запрос `https://www.cloudflare.com/cdn-cgi/trace` через прокси (туннель CONNECT / SOCKS5 — свой,
-//! логин и пароль — как есть; TLS — rustls, как у ureq) → отклик, выходной IP (`ip=`), страна (`loc=`).
-//! Cloudflare видит выходной IP прокси, не пользователя. Ничего не делается в фоне — только по кнопке.
+//! Прокси: один запрос `http://www.cloudflare.com/cdn-cgi/trace` через прокси (туннель CONNECT / SOCKS5 — свой,
+//! логин и пароль — как есть) → отклик, выходной IP (`ip=`), страна (`loc=`). По `http://`, не `https://`: без
+//! второго TLS-рукопожатия (с Cloudflare) — ~1,7 КБ вместо ~7 КБ и меньше процессора (решение пользователя 03.12);
+//! до сервера прокси трафик и так шифрует сам прокси. Прокси не пускает туннель на порт 80 (бывает у HTTP-прокси) —
+//! тот же запрос по `https://` (TLS — rustls, как у ureq). Cloudflare видит выходной IP прокси, не пользователя.
 
 use crate::model::{Check, ProxyKind};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
-/// `https://www.cloudflare.com/cdn-cgi/trace`.
+/// `http://www.cloudflare.com/cdn-cgi/trace` (запасной — `https://`).
 pub const TRACE_HOST: &str = "www.cloudflare.com";
 const TRACE_PATH: &str = "/cdn-cgi/trace";
 const TIMEOUT: Duration = Duration::from_secs(8);
@@ -101,11 +103,91 @@ fn https_get(stream: TcpStream) -> Result<(String, u32), String> {
     Ok((body, t.elapsed().as_millis() as u32))
 }
 
-/// Через HTTP-прокси: CONNECT с логином и паролем как есть, дальше HTTPS.
+/// Запрос по `http://` поверх уже открытого туннеля. Отклик — как у `https_get`: время одного запроса по готовой
+/// цепочке. Xray отвечает «туннель открыт» сразу, ещё не дозвонившись до сервера, — поэтому первый запрос
+/// прогревает цепочку (подключение к серверу и к Cloudflare), а замеряется второй по тому же соединению
+/// (у `https://` эту роль играло TLS-рукопожатие). Закрыл соединение после первого — его ответ и время.
+fn http_get(mut stream: TcpStream) -> Result<(String, u32), String> {
+    let req = |keep: bool| {
+        format!(
+            "GET {TRACE_PATH} HTTP/1.1\r\nHost: {TRACE_HOST}\r\nUser-Agent: curl/8\r\nAccept: */*\r\nConnection: {}\r\n\r\n",
+            if keep { "keep-alive" } else { "close" }
+        )
+    };
+    let io = |e: std::io::Error| short_err(&e.to_string());
+    let t = Instant::now();
+    stream.write_all(req(true).as_bytes()).map_err(io)?;
+    let (first, keep) = read_one(&mut stream)?;
+    let first_ms = t.elapsed().as_millis() as u32;
+    if !keep {
+        return Ok((first, first_ms));
+    }
+    let t = Instant::now();
+    if stream.write_all(req(false).as_bytes()).is_err() {
+        return Ok((first, first_ms));
+    }
+    match read_one(&mut stream) {
+        Ok((body, _)) => Ok((body, t.elapsed().as_millis() as u32)),
+        Err(_) => Ok((first, first_ms)),
+    }
+}
+
+/// Один ответ HTTP/1.1 целиком (заголовки и тело по Content-Length), не дожидаясь закрытия соединения. Код ответа —
+/// как у `read_response`. Второе значение — можно ли слать следующий запрос.
+fn read_one(s: &mut impl Read) -> Result<(String, bool), String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if buf.len() > 16 * 1024 {
+            return Err(t!("unexpected response", "непонятный ответ").into());
+        }
+        match s.read(&mut chunk) {
+            Ok(0) if buf.is_empty() => return Err(t!("proxy closed connection", "прокси закрыл соединение").into()),
+            Ok(0) => return Err(t!("unexpected response", "непонятный ответ").into()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(short_err(&e.to_string())),
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+    let header = |name: &str| head.lines().find_map(|l| l.strip_prefix(name)).map(|v| v.trim().to_string());
+    let len = header("content-length:").and_then(|v| v.parse::<usize>().ok());
+    let keep = len.is_some() && header("connection:").as_deref() != Some("close");
+    let want = end + len.unwrap_or(64 * 1024).min(64 * 1024);
+    while buf.len() < want {
+        match s.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) if len.is_none() => break,
+            Err(e) => return Err(short_err(&e.to_string())),
+        }
+    }
+    let text = String::from_utf8_lossy(&buf).to_string();
+    match text.split_whitespace().nth(1).unwrap_or("") {
+        "200" => Ok((text, keep)),
+        "407" => Err(t!("invalid username or password", "неверный логин или пароль").into()),
+        other => Err(tf!("response {other}", "ответ {other}")),
+    }
+}
+
+/// Через HTTP-прокси: туннель на порт 80 и запрос по `http://`; на 80 не пускает — по `https://`.
 fn via_http(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u32), String> {
+    match http_tunnel(host, port, user, pass, 80)? {
+        Some(s) => http_get(s),
+        None => match http_tunnel(host, port, user, pass, 443)? {
+            Some(s) => https_get(s),
+            None => Err(t!("proxy denied connection", "прокси запретил соединение").into()),
+        },
+    }
+}
+
+/// CONNECT с логином и паролем как есть. `None` — прокси не пускает на этот порт (403/405).
+fn http_tunnel(host: &str, port: u16, user: &str, pass: &str, to: u16) -> Result<Option<TcpStream>, String> {
     use base64::Engine;
     let mut s = connect(host, port)?;
-    let mut req = format!("CONNECT {TRACE_HOST}:443 HTTP/1.1\r\nHost: {TRACE_HOST}:443\r\n");
+    let mut req = format!("CONNECT {TRACE_HOST}:{to} HTTP/1.1\r\nHost: {TRACE_HOST}:{to}\r\n");
     if !user.is_empty() {
         let b = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
         req.push_str(&format!("Proxy-Authorization: Basic {b}\r\n"));
@@ -127,15 +209,27 @@ fn via_http(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u3
     }
     let text = String::from_utf8_lossy(&head);
     match text.split_whitespace().nth(1).unwrap_or("") {
-        "200" => https_get(s),
+        "200" => Ok(Some(s)),
         "407" => Err(t!("invalid username or password", "неверный логин или пароль").into()),
-        "403" => Err(t!("proxy denied connection", "прокси запретил соединение").into()),
+        "403" | "405" => Ok(None),
         other => Err(tf!("proxy returned {other}", "прокси ответил {other}")),
     }
 }
 
-/// Через SOCKS5: логин/пароль (RFC 1929), адрес — доменом (разрешает сам прокси).
+/// Через SOCKS5: порт 80 и запрос по `http://`; на 80 не пускает — по `https://`.
 fn via_socks(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u32), String> {
+    match socks_tunnel(host, port, user, pass, 80)? {
+        Some(s) => http_get(s),
+        None => match socks_tunnel(host, port, user, pass, 443)? {
+            Some(s) => https_get(s),
+            None => Err(t!("proxy denied connection", "прокси запретил соединение").into()),
+        },
+    }
+}
+
+/// SOCKS5: логин/пароль (RFC 1929), адрес — доменом (разрешает сам прокси). `None` — прокси не пускает на этот
+/// порт (правила, ответ 2).
+fn socks_tunnel(host: &str, port: u16, user: &str, pass: &str, to: u16) -> Result<Option<TcpStream>, String> {
     let mut s = connect(host, port)?;
     let io = |e: std::io::Error| short_err(&e.to_string());
     let methods: &[u8] = if user.is_empty() { &[5, 1, 0] } else { &[5, 2, 0, 2] };
@@ -165,13 +259,15 @@ fn via_socks(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u
     let h = TRACE_HOST.as_bytes();
     let mut req = vec![5, 1, 0, 3, h.len() as u8];
     req.extend_from_slice(h);
-    req.extend_from_slice(&443u16.to_be_bytes());
+    req.extend_from_slice(&to.to_be_bytes());
     s.write_all(&req).map_err(io)?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).map_err(io)?;
+    if head[1] == 2 {
+        return Ok(None);
+    }
     if head[1] != 0 {
         return Err(match head[1] {
-            2 => t!("proxy denied connection", "прокси запретил соединение").into(),
             3 | 4 => t!("network unreachable from proxy", "сеть недоступна с прокси").into(),
             5 => t!("connection refused", "соединение отклонено").into(),
             n => tf!("SOCKS5: error {n}", "SOCKS5: ошибка {n}"),
@@ -189,7 +285,7 @@ fn via_socks(host: &str, port: u16, user: &str, pass: &str) -> Result<(String, u
     };
     let mut rest = vec![0u8; skip];
     s.read_exact(&mut rest).map_err(io)?;
-    https_get(s)
+    Ok(Some(s))
 }
 
 fn short_err(e: &str) -> String {

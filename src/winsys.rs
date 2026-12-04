@@ -169,37 +169,9 @@ pub struct DnsServer {
 /// прямой запрос сначала ждал бы мёртвый сервер. Свой адаптер перехвата (198.18.0.0/15) и служебные IPv6 Windows
 /// (`fe80::`, `fec0:0:0:ffff::`) не в счёт. Только чтение.
 pub fn dns_servers() -> Vec<DnsServer> {
-    use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-    };
+    use windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
     use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6};
-    let mut size: u32 = 16 * 1024;
-    let mut buf: Vec<u64> = Vec::new();
-    let mut ok = false;
-    for _ in 0..3 {
-        buf = vec![0u64; (size as usize).div_ceil(8)];
-        let r = unsafe {
-            GetAdaptersAddresses(
-                AF_UNSPEC.0 as u32,
-                GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
-                None,
-                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
-                &mut size,
-            )
-        };
-        if r == 0 {
-            ok = true;
-            break;
-        }
-        if r != 111 {
-            // Не ERROR_BUFFER_OVERFLOW — читать нечего.
-            break;
-        }
-    }
-    if !ok {
-        return Vec::new();
-    }
+    let Some(buf) = adapters_buf() else { return Vec::new() };
     let mut adapters: Vec<(u32, String, Vec<std::net::IpAddr>)> = Vec::new();
     unsafe {
         let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
@@ -213,16 +185,9 @@ pub fn dns_servers() -> Vec<DnsServer> {
             let mut d = ad.FirstDnsServerAddress;
             while let Some(dns) = d.as_ref() {
                 d = dns.Next;
-                let sa = dns.Address.lpSockaddr;
-                if sa.is_null() {
-                    continue;
+                if let Some(ip) = sockaddr_ip(dns.Address.lpSockaddr) {
+                    ips.push(ip);
                 }
-                let ip: std::net::IpAddr = match (*sa).sa_family {
-                    f if f == AF_INET => std::net::Ipv4Addr::from((*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr.to_ne_bytes()).into(),
-                    f if f == AF_INET6 => std::net::Ipv6Addr::from((*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte).into(),
-                    _ => continue,
-                };
-                ips.push(ip);
             }
             adapters.push((ad.Ipv4Metric, guid, ips));
         }
@@ -248,6 +213,121 @@ pub fn dns_servers() -> Vec<DnsServer> {
     out
 }
 
+
+/// Адаптеры Windows (`GetAdaptersAddresses`, со шлюзами): буфер со списком `IP_ADAPTER_ADDRESSES_LH`.
+fn adapters_buf() -> Option<Vec<u64>> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+    let mut size: u32 = 16 * 1024;
+    for _ in 0..3 {
+        let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+        let r = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
+                None,
+                Some(buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            )
+        };
+        if r == 0 {
+            return Some(buf);
+        }
+        if r != 111 {
+            // Не ERROR_BUFFER_OVERFLOW — читать нечего.
+            return None;
+        }
+    }
+    None
+}
+
+/// Адрес из `SOCKADDR` (IPv4 или IPv6).
+unsafe fn sockaddr_ip(sa: *const windows::Win32::Networking::WinSock::SOCKADDR) -> Option<std::net::IpAddr> {
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
+    let f = sa.as_ref()?.sa_family;
+    if f == AF_INET {
+        Some(std::net::Ipv4Addr::from((*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_addr.to_ne_bytes()).into())
+    } else if f == AF_INET6 {
+        Some(std::net::Ipv6Addr::from((*(sa as *const SOCKADDR_IN6)).sin6_addr.u.Byte).into())
+    } else {
+        None
+    }
+}
+
+/// «Отпечаток» сети: подключённые адаптеры со шлюзом (без своего адаптера перехвата 198.18.0.0/15), их адреса и
+/// шлюзы. Сеть та же (событие от смены служебных адресов, своего адаптера) — отпечаток тот же. Только чтение.
+pub fn net_fingerprint() -> Vec<String> {
+    use windows::Win32::NetworkManagement::IpHelper::IP_ADAPTER_ADDRESSES_LH;
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    let Some(buf) = adapters_buf() else { return Vec::new() };
+    let own = |ip: &std::net::IpAddr| matches!(ip, std::net::IpAddr::V4(v) if v.octets()[0] == 198 && (v.octets()[1] & 0xfe) == 18);
+    let mut out = Vec::new();
+    unsafe {
+        let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while let Some(ad) = a.as_ref() {
+            a = ad.Next;
+            if ad.OperStatus != IfOperStatusUp || ad.FirstGatewayAddress.is_null() {
+                continue;
+            }
+            let name = ad.AdapterName.to_string().unwrap_or_default();
+            let mut items = Vec::new();
+            let mut u = ad.FirstUnicastAddress;
+            while let Some(x) = u.as_ref() {
+                u = x.Next;
+                items.extend(sockaddr_ip(x.Address.lpSockaddr).filter(|ip| !matches!(ip, std::net::IpAddr::V6(v) if (v.segments()[0] & 0xffc0) == 0xfe80)));
+            }
+            if items.iter().any(own) {
+                continue;
+            }
+            let mut g = ad.FirstGatewayAddress;
+            while let Some(x) = g.as_ref() {
+                g = x.Next;
+                items.extend(sockaddr_ip(x.Address.lpSockaddr));
+            }
+            out.extend(items.into_iter().map(|ip| format!("{name} {ip}")));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Слежение за сетью без опросов: Windows сама вызывает Shuntway при смене IP-адресов (`NotifyUnicastIpAddressChange`)
+/// и при выходе из сна (`PowerRegisterSuspendResumeNotification`); `on_event(slept)`. Регистрация — на всё время
+/// работы.
+pub fn watch_network(on_event: fn(bool)) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::IpHelper::{NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW};
+    use windows::Win32::Networking::WinSock::AF_UNSPEC;
+    use windows::Win32::System::Power::{PowerRegisterSuspendResumeNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
+    use windows::Win32::UI::WindowsAndMessaging::{DEVICE_NOTIFY_CALLBACK, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND};
+    static ON_EVENT: std::sync::OnceLock<fn(bool)> = std::sync::OnceLock::new();
+    if ON_EVENT.set(on_event).is_err() {
+        return;
+    }
+    unsafe extern "system" fn addr_changed(_: *const core::ffi::c_void, _: *const MIB_UNICASTIPADDRESS_ROW, _: MIB_NOTIFICATION_TYPE) {
+        if let Some(f) = ON_EVENT.get() {
+            f(false);
+        }
+    }
+    unsafe extern "system" fn power(_: *const core::ffi::c_void, kind: u32, _: *const core::ffi::c_void) -> u32 {
+        if kind == PBT_APMRESUMEAUTOMATIC || kind == PBT_APMRESUMESUSPEND {
+            if let Some(f) = ON_EVENT.get() {
+                f(true);
+            }
+        }
+        0
+    }
+    unsafe {
+        let mut h = HANDLE::default();
+        let _ = NotifyUnicastIpAddressChange(AF_UNSPEC, Some(addr_changed), None, false, &mut h);
+        let params: &'static DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS =
+            Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(power), Context: std::ptr::null_mut() }));
+        let mut reg: *mut core::ffi::c_void = std::ptr::null_mut();
+        let _ = PowerRegisterSuspendResumeNotification(DEVICE_NOTIFY_CALLBACK, HANDLE(params as *const _ as *mut _), &mut reg);
+    }
+}
 
 /// Значение HKLM\key любого текстового вида (REG_SZ, REG_MULTI_SZ — строки через \0) или DWORD (как число).
 fn reg_any(key: &str, name: &str) -> Option<String> {

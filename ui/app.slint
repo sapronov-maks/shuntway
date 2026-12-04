@@ -277,6 +277,57 @@ component CopyIconBtn inherits Rectangle {
     }
 }
 
+// Заголовок колонки с сортировкой: щелчок — по возрастанию → по убыванию → обычный порядок; стрелка — как сейчас.
+component SortHead inherits Rectangle {
+    in property <string> label;
+    in property <string> key;
+    in property <string> cur;      // «ping» — по возрастанию, «-ping» — по убыванию
+    callback clicked;
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    Text {
+        width: 100%;
+        height: 100%;
+        text: root.label + (root.cur == root.key ? " ↑" : root.cur == "-" + root.key ? " ↓" : "");
+        font-size: 12px;
+        font-weight: 500;
+        color: root.cur == root.key || root.cur == "-" + root.key ? P.text-soft : P.dim;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+// Строка-действие окна «пропал из подписки»: заголовок и пояснение, щелчок — выбрать.
+component ActionRow inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    callback clicked;
+
+    height: ar-col.preferred-height;
+    border-radius: 6px;
+    background: ar-ta.has-hover ? P.seg-active : transparent;
+
+    ar-ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+
+    ar-col := VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 2px;
+
+        Text { text: root.title; font-size: 13.5px; font-weight: 600; color: P.text; wrap: word-wrap; }
+        if root.note != "": Text { text: root.note; font-size: 12px; color: P.dim; wrap: word-wrap; }
+    }
+}
+
 component ToggleSwitch inherits Rectangle {
     in property <bool> checked;
     callback toggled;
@@ -811,6 +862,11 @@ export component AppWindow inherits Window {
     in property <string> xray-version;
     in property <string> xray-status;
     in property <string> xray-previous;
+    // «Режим экономии» (включён, пока всё, что Shuntway делает сама, выключено) и «Искать новую версию раз в сутки».
+    in property <bool> eco;
+    in property <bool> update-check: true;
+    callback eco-set(bool);
+    callback update-check-set(bool);
     callback set-autostart(bool);
     callback set-firewall(bool);
     callback set-on-start(int);
@@ -941,6 +997,7 @@ export component AppWindow inherits Window {
     in-out property <int> se-every;
     in property <[string]> se-via-labels;
     in-out property <int> se-via-index;
+    in-out property <bool> se-check-after;
     in property <string> se-error;
     callback se-open-support();
     callback se-reset-hwid();
@@ -1001,6 +1058,14 @@ export component AppWindow inherits Window {
     // 7 Подтверждение
     in property <string> confirm-text;
     callback confirm-ok();
+    // Окно «пропал из подписки» (диалог 11): заголовок, пояснение, кнопка «Авто» раздела (пусто — нет).
+    in property <string> gone-title;
+    in property <string> gone-text;
+    in property <string> gone-auto;
+    in property <string> gone-auto-note;
+    callback gone-to-auto();
+    callback gone-other();
+    callback gone-none();
 
     // Общий список «через»
     in property <[TargetRow]> targets;
@@ -1067,6 +1132,12 @@ export component AppWindow inherits Window {
     in-out property <length> port-w-ip: 110px;
     in-out property <length> port-w-country: 95px;
     callback col-saved(string, int);
+    // Сортировка таблиц (`View::sort`): колонка или «-колонка» (по убыванию); пусто — обычный порядок.
+    in property <string> sort-exits;
+    in property <string> sort-ports;
+    in property <string> sort-programs;
+    in property <string> sort-sites;
+    callback sort-by(string, string);
     // Журнал: «Отлавливать подключения» (по умолчанию выключено).
     in-out property <bool> capture;
     callback capture-set(bool);
@@ -2401,7 +2472,7 @@ export component AppWindow inherits Window {
                                     enabled: !root.sub-updating;
                                     clicked => { root.group-sub-update(root.current-group-id); }
                                 }
-                                if !root.group-is-assigned: AppButton {
+                                AppButton {
                                     text: @tr("Check all");
                                     clicked => { root.check-all(); }
                                 }
@@ -2514,38 +2585,38 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             width: root.exit-col-addr;
                                             // адрес
-                                            Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Proxy"); key: "addr"; cur: root.sort-exits; clicked => { root.sort-by("exits", "addr"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-w-addr; shown: root.exit-col-addr; least: 120px; done(w) => { root.col-saved("exits.addr", w / 1px); } }
                                         }
                                         if root.group-is-assigned: Rectangle {
                                             width: root.exit-col-used;
-                                            Text { width: 100%; height: 100%; text: @tr("Used by"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Used by"); key: "used"; cur: root.sort-exits; clicked => { root.sort-by("exits", "used"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-w-used; least: 80px; done(w) => { root.col-saved("exits.used", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-ip;
-                                            Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Exit IP"); key: "ip"; cur: root.sort-exits; clicked => { root.sort-by("exits", "ip"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-ip; least: 70px; done(w) => { root.col-saved("exits.ip", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-type;
-                                            Text { width: 100%; height: 100%; text: @tr("Type"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Type"); key: "type"; cur: root.sort-exits; clicked => { root.sort-by("exits", "type"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-type; least: 50px; done(w) => { root.col-saved("exits.type", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-country;
                                             // страна
-                                            Text { width: 100%; height: 100%; text: @tr("Country"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Country"); key: "country"; cur: root.sort-exits; clicked => { root.sort-by("exits", "country"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-country; least: 60px; done(w) => { root.col-saved("exits.country", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-ping;
-                                            Text { width: 100%; height: 100%; text: @tr("Latency"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Latency"); key: "ping"; cur: root.sort-exits; clicked => { root.sort-by("exits", "ping"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-ping; least: 70px; done(w) => { root.col-saved("exits.ping", w / 1px); } }
                                         }
                                         Rectangle {
                                             width: root.exit-col-port;
-                                            Text { width: 100%; height: 100%; text: @tr("Local port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Local port"); key: "port"; cur: root.sort-exits; clicked => { root.sort-by("exits", "port"); } }
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.exit-col-port; least: 80px; done(w) => { root.col-saved("exits.port", w / 1px); } }
                                         }
                                         Rectangle { width: root.exit-col-copy; }
@@ -3039,13 +3110,13 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             width: root.prog-w-app;
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.prog-w-app; least: 160px; done(w) => { root.col-saved("programs.app", w / 1px); } }
-                                            Text { width: 100%; height: 100%; text: @tr("App"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("App"); key: "app"; cur: root.sort-programs; clicked => { root.sort-by("programs", "app"); } }
                                         }
                                         Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 240px;
                                             clip: true;
-                                            Text { width: 100%; height: 100%; text: @tr("Via"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Via"); key: "via"; cur: root.sort-programs; clicked => { root.sort-by("programs", "via"); } }
                                         }
                                     }
                                 }
@@ -3382,13 +3453,13 @@ export component AppWindow inherits Window {
                                         Rectangle {
                                             width: root.site-w-domain;
                                             ColGrip { x: parent.width; height: parent.height; col-width <=> root.site-w-domain; least: 160px; done(w) => { root.col-saved("sites.domain", w / 1px); } }
-                                            Text { width: 100%; height: 100%; text: @tr("Site"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Site"); key: "domain"; cur: root.sort-sites; clicked => { root.sort-by("sites", "domain"); } }
                                         }
                                         Rectangle {
                                             horizontal-stretch: 1;
                                             min-width: 240px;
                                             clip: true;
-                                            Text { width: 100%; height: 100%; text: @tr("Via"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; }
+                                            SortHead { width: 100%; height: 100%; label: @tr("Via"); key: "via"; cur: root.sort-sites; clicked => { root.sort-by("sites", "via"); } }
                                         }
                                     }
                                 }
@@ -3668,32 +3739,32 @@ export component AppWindow inherits Window {
 
                                                 Rectangle {
                                                     width: root.port-w-addr;
-                                                    Text { width: 100%; height: 100%; text: @tr("Local port"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    SortHead { width: 100%; height: 100%; label: @tr("Local port"); key: "addr"; cur: root.sort-ports; clicked => { root.sort-by("ports", "addr"); } }
                                                     ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-addr; least: 150px; done(w) => { root.col-saved("ports.addr", w / 1px); } }
                                                 }
                                                 Rectangle {
                                                     width: root.port-w-name + ports-sv.extra;
-                                                    Text { width: 100%; height: 100%; text: @tr("Name"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    SortHead { width: 100%; height: 100%; label: @tr("Name"); key: "name"; cur: root.sort-ports; clicked => { root.sort-by("ports", "name"); } }
                                                     ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-name; least: 70px; done(w) => { root.col-saved("ports.name", w / 1px); } }
                                                 }
                                                 Rectangle {
                                                     width: root.port-w-proxy;
-                                                    Text { width: 100%; height: 100%; text: @tr("Proxy"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    SortHead { width: 100%; height: 100%; label: @tr("Proxy"); key: "proxy"; cur: root.sort-ports; clicked => { root.sort-by("ports", "proxy"); } }
                                                     ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-proxy; least: 70px; done(w) => { root.col-saved("ports.proxy", w / 1px); } }
                                                 }
                                                 Rectangle {
                                                     width: root.port-w-group;
-                                                    Text { width: 100%; height: 100%; text: @tr("Group"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    SortHead { width: 100%; height: 100%; label: @tr("Group"); key: "group"; cur: root.sort-ports; clicked => { root.sort-by("ports", "group"); } }
                                                     ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-group; least: 70px; done(w) => { root.col-saved("ports.group", w / 1px); } }
                                                 }
                                                 Rectangle {
                                                     width: root.port-w-ip;
-                                                    Text { width: 100%; height: 100%; text: @tr("Exit IP"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    SortHead { width: 100%; height: 100%; label: @tr("Exit IP"); key: "ip"; cur: root.sort-ports; clicked => { root.sort-by("ports", "ip"); } }
                                                     ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-ip; least: 70px; done(w) => { root.col-saved("ports.ip", w / 1px); } }
                                                 }
                                                 Rectangle {
                                                     width: root.port-w-country;
-                                                    Text { width: 100%; height: 100%; text: @tr("Country"); font-size: 12px; font-weight: 500; color: P.dim; vertical-alignment: center; overflow: elide; }
+                                                    SortHead { width: 100%; height: 100%; label: @tr("Country"); key: "country"; cur: root.sort-ports; clicked => { root.sort-by("ports", "country"); } }
                                                     ColGrip { x: parent.width; height: parent.height; col-width <=> root.port-w-country; least: 60px; done(w) => { root.col-saved("ports.country", w / 1px); } }
                                                 }
                                             }
@@ -4162,6 +4233,69 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
+                                // Секция ЭКОНОМИЯ: одна галочка выключает всё, что Shuntway делает сама (ноутбук от батареи).
+                                Rectangle {
+                                    border-width: 1px;
+                                    border-color: P.line;
+                                    border-radius: 8px;
+
+                                    VerticalLayout {
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        padding-top: 12px;
+                                        padding-bottom: 12px;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: @tr("ECONOMY");
+                                            font-size: 11px;
+                                            font-weight: 600;
+                                            letter-spacing: 0.8px;
+                                            color: P.dim;
+                                        }
+
+                                        HorizontalLayout {
+                                            height: 36px;
+                                            spacing: 12px;
+
+                                            Text {
+                                                text: root.eco ? @tr("Economy mode is on") : @tr("Economy mode");
+                                                font-size: 13.5px;
+                                                color: P.text;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+
+                                            ToggleSwitch {
+                                                checked: root.eco;
+                                                y: (parent.height - self.height) / 2;
+                                                toggled => { root.eco-set(!root.eco); }
+                                            }
+                                        }
+
+                                        // Коротко; полный текст — в плашке при наведении.
+                                        Rectangle {
+                                            height: self.preferred-height;
+                                            Text {
+                                                width: parent.width;
+                                                text: @tr("Nothing in the background: no scheduled checks, updates or \"Auto\". For a laptop on battery.") + "  (?)";
+                                                font-size: 12.5px;
+                                                color: P.dim;
+                                                wrap: word-wrap;
+                                            }
+                                            TouchArea {
+                                                changed has-hover => {
+                                                    if self.has-hover {
+                                                        root.show-hint(@tr("Shuntway does nothing by itself: subscriptions update only with the button, \"Auto\" is off everywhere (where it was selected, the server it was on stays), the new version is checked only with the button, connections are not captured. Ports, apps, sites and the VPN exit keep working. Turn any of these on and economy mode turns off; turn it off here and everything is back as before. Lightest of all for the processor is the \"Ports only\" mode."));
+                                                    } else {
+                                                        root.hide-hint(@tr("Shuntway does nothing by itself: subscriptions update only with the button, \"Auto\" is off everywhere (where it was selected, the server it was on stays), the new version is checked only with the button, connections are not captured. Ports, apps, sites and the VPN exit keep working. Turn any of these on and economy mode turns off; turn it off here and everything is back as before. Lightest of all for the processor is the \"Ports only\" mode."));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 // Секция ОБНОВЛЕНИЯ: одна кнопка ставит всё новое (Xray и саму программу).
                                 Rectangle {
                                     border-width: 1px;
@@ -4236,6 +4370,27 @@ export component AppWindow inherits Window {
                                                     btn-height: 32px;
                                                     clicked => { root.xray-rollback(); }
                                                 }
+                                            }
+                                        }
+
+                                        Rectangle { height: 1px; background: P.row-line; }
+
+                                        HorizontalLayout {
+                                            height: 36px;
+                                            spacing: 12px;
+
+                                            Text {
+                                                text: @tr("Check for a new version once a day");
+                                                font-size: 13.5px;
+                                                color: P.text;
+                                                horizontal-stretch: 1;
+                                                vertical-alignment: center;
+                                            }
+
+                                            ToggleSwitch {
+                                                checked: root.update-check;
+                                                y: (parent.height - self.height) / 2;
+                                                toggled => { root.update-check-set(!root.update-check); }
                                             }
                                         }
                                     }
@@ -5850,6 +6005,71 @@ export component AppWindow inherits Window {
                 }
             }
 
+            // ── Диалог 11: Сервер или раздел пропал из подписки, а на нём правила — что делать
+            if root.dialog == 11: Rectangle {
+                width: 480px;
+                height: min(d11-col.preferred-height, parent.height - 28px);
+                border-radius: 10px;
+                border-width: 1px;
+                border-color: P.border;
+                background: P.card;
+
+                TouchArea { }
+
+                d11-col := VerticalLayout {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    Text {
+                        text: root.gone-title;
+                        font-size: 16px;
+                        font-weight: 600;
+                        color: P.text;
+                        wrap: word-wrap;
+                    }
+
+                    Text {
+                        text: root.gone-text;
+                        font-size: 13px;
+                        color: P.muted;
+                        wrap: word-wrap;
+                    }
+
+                    Rectangle {
+                        border-width: 1px;
+                        border-color: P.border;
+                        border-radius: 8px;
+                        height: d11-acts.preferred-height;
+
+                        d11-acts := VerticalLayout {
+                            padding: 4px;
+                            spacing: 2px;
+
+                            if root.gone-auto != "": ActionRow {
+                                title: root.gone-auto;
+                                note: root.gone-auto-note;
+                                clicked => { root.gone-to-auto(); }
+                            }
+                            ActionRow {
+                                title: @tr("Choose another exit");
+                                note: @tr("a proxy, a server or \"Auto\" of any group");
+                                clicked => { root.gone-other(); }
+                            }
+                            ActionRow {
+                                title: @tr("No rule");
+                                note: @tr("app and site rules are removed, the port and proxy shortcuts go direct, no VPN exit");
+                                clicked => { root.gone-none(); }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        AppButton { text: @tr("Later"); ghost: true; clicked => { root.close-dialog(); } }
+                    }
+                }
+            }
+
             // ── Диалог 9: Настройки подписки
             if root.dialog == 9: Rectangle {
                 width: 620px;
@@ -5977,6 +6197,12 @@ export component AppWindow inherits Window {
                                         selected <=> root.se-every;
                                     }
                                 }
+                            }
+
+                            ToggleRow {
+                                label: @tr("Check servers after update");
+                                note: @tr("Only sections whose \"Auto\" is selected somewhere — the provider may have changed the servers");
+                                checked <=> root.se-check-after;
                             }
 
                             VerticalLayout {

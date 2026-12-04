@@ -77,7 +77,7 @@ pub struct Info {
     pub support_url: String,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Subscription {
     pub id: String,
@@ -105,6 +105,30 @@ pub struct Subscription {
     pub tried: u64,
     /// Ошибка последней попытки; пусто — обошлось.
     pub error: String,
+    /// После обновления проверить разделы, чей «Авто» где-то выбран (серверы могли смениться). Как на телефоне.
+    pub check_after: bool,
+}
+
+impl Default for Subscription {
+    fn default() -> Self {
+        Subscription {
+            id: String::new(),
+            url: String::new(),
+            client: Default::default(),
+            user_agent: String::new(),
+            hwid: String::new(),
+            every: Default::default(),
+            via_port: 0,
+            off: Vec::new(),
+            sections: Vec::new(),
+            layout: Vec::new(),
+            info: Default::default(),
+            updated: 0,
+            tried: 0,
+            error: String::new(),
+            check_after: true,
+        }
+    }
 }
 
 impl Subscription {
@@ -455,9 +479,10 @@ pub struct Merged {
     pub servers: usize,
     pub added: usize,
     pub changed: usize,
-    /// Убраны провайдером (удалены).
+    /// Убраны провайдером.
     pub removed: usize,
-    /// Из них были выбраны в порту, программе, сайте или выходе VPN — там теперь «Нет выхода».
+    /// Из них (и пропавших разделов с выбранным «Авто») — выбраны в порту, программе, сайте или выходе VPN: оставлены
+    /// серыми «нет в подписке», окно спросит, что с ними делать.
     pub gone: usize,
 }
 
@@ -479,11 +504,13 @@ pub fn merge(s: &mut Settings, sub_id: &str, f: &Fetched) -> Merged {
     let (old, rest): (Vec<Group>, Vec<Group>) = std::mem::take(&mut s.groups).into_iter().partition(|g| g.sub == sub_id);
     s.groups = rest;
     let old_proxy = |id: &str| old.iter().flat_map(|g| g.proxies.iter()).find(|p| p.id == id);
+    // Свои названия из копии настроек (серверов в ней нет).
+    let old_name = |id: &str| old.iter().find_map(|g| g.names.get(id)).cloned();
     let mut fresh: Vec<Group> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     for sec in f.sections.iter().filter(|x| !off.contains(&x.name) && !x.servers.is_empty()) {
         let mut g = match old.iter().find(|g| g.section == sec.name) {
-            Some(g) => Group { proxies: Vec::new(), ..g.clone() },
+            Some(g) => Group { proxies: Vec::new(), names: Default::default(), ..g.clone() },
             None => {
                 // Свои группы подписки сейчас вне s.groups — занятость проверяем и среди них.
                 let taken = |id: &str| fresh.iter().chain(old.iter()).chain(s.groups.iter()).any(|x| x.id == id) || s.proxy(id).is_some();
@@ -508,7 +535,8 @@ pub fn merge(s: &mut Settings, sub_id: &str, f: &Fetched) -> Merged {
                     m.added += 1;
                     // Подписка ссылками: имя сервера у провайдера («#Нидерланды 1») — его название (переименовать можно,
                     // своё имя обновление не трогает). Ключ JSON-подписки — тег выхода («proxy#2») — не название.
-                    let name = if f.links && srv.key != srv.kind.endpoint() { srv.key.clone() } else { String::new() };
+                    let name = old_name(&id)
+                        .unwrap_or_else(|| if f.links && srv.key != srv.kind.endpoint() { srv.key.clone() } else { String::new() });
                     Proxy { id: id.clone(), name, kind: srv.kind.clone(), check: None, gone: false }
                 }
             };
@@ -518,18 +546,36 @@ pub fn merge(s: &mut Settings, sub_id: &str, f: &Fetched) -> Merged {
         }
         fresh.push(g);
     }
-    // Убранное провайдером удаляется (решение пользователя 02.12): что было выбрано на этих серверах (порт,
-    // программа, сайт, выход VPN), остаётся без выхода — помечено «Нет выхода», трафик через него — в блок (не тихо
-    // напрямую), пока пользователь не выберет новый.
+    // Убранное провайдером: без правил — удаляется; выбранное в порту, программе, сайте или выходе VPN — остаётся
+    // серым («нет в подписке», трафик идёт по-старому), окно спрашивает, что с ним делать (решение пользователя 03.12,
+    // как на телефоне). Пропал весь раздел, а его «Авто» выбран — группа остаётся (без живых серверов «Авто» — блок).
+    let refs = s.referenced();
     for og in &old {
+        let mut kept = Vec::new();
         for p in &og.proxies {
             if ids.contains(&p.id) {
                 continue;
             }
-            m.removed += 1;
-            let (a, b, c, vpn) = s.usage(&p.id);
-            if a + b + c > 0 || vpn {
-                m.gone += 1;
+            if !p.gone {
+                m.removed += 1;
+            }
+            if refs.contains(&p.id) {
+                if !p.gone {
+                    m.gone += 1;
+                }
+                kept.push(Proxy { gone: true, ..p.clone() });
+            }
+        }
+        match fresh.iter_mut().find(|g| g.id == og.id) {
+            Some(g) => g.proxies.extend(kept),
+            None => {
+                let auto_used = refs.contains(&auto_id(&og.id));
+                if !kept.is_empty() || auto_used {
+                    if auto_used && og.proxies.iter().any(|p| !p.gone) {
+                        m.gone += 1;
+                    }
+                    fresh.push(Group { proxies: kept, names: Default::default(), ..og.clone() });
+                }
             }
         }
     }
@@ -665,8 +711,36 @@ mod tests {
     fn with_sub() -> Settings {
         let mut s = Settings::first_run();
         s.groups = vec![Group { id: "mine".into(), name: "Mine".into(), ..Default::default() }];
-        s.subs.push(Subscription { id: "sub1".into(), ..Default::default() });
+        s.subs.push(Subscription { id: "sub1".into(), updated: 1, ..Default::default() });
         s
+    }
+
+    #[test]
+    fn export_without_sub_servers_restores_names() {
+        // Как на телефоне: в копии нет серверов подписок, свои названия — в `names`; после загрузки группы ждут
+        // скачивания (не «пропали»), правила и «Авто» на месте; скачали — серверы с теми же id и своими названиями.
+        use crate::model::{Port, Target};
+        let mut s = with_sub();
+        let f = || fetched(vec![("Germany", vec![("de", "203.0.113.1"), ("de2", "203.0.113.2")], true)]);
+        merge(&mut s, "sub1", &f());
+        let gid = s.groups[1].id.clone();
+        let de2 = s.groups[1].proxies[1].id.clone();
+        s.proxy_mut(&de2).unwrap().name = "My DE".into();
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(de2.clone()), sites: false });
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18120, name: String::new(), target: Target::Proxy(auto_id(&gid)), sites: false });
+        let text = serde_json::to_string(&s.for_export()).unwrap();
+        assert!(!text.contains("203.0.113."), "серверов подписки в копии нет");
+        let mut back = Settings::from_json(serde_json::from_str(&text).unwrap()).unwrap();
+        assert!(back.sub_pending("sub1"));
+        back.drop_unused_gone();
+        assert!(back.groups.iter().any(|g| g.id == gid && g.auto), "группа ждёт скачивания");
+        assert!(back.gone_used().is_empty(), "не спрашивать о пропаже до скачивания");
+        merge(&mut back, "sub1", &f());
+        back.subs[0].updated = 2;
+        assert_eq!(back.proxy(&de2).unwrap().name, "My DE");
+        assert!(back.groups.iter().all(|g| g.names.is_empty()));
+        assert_eq!(back.ports[0].target, Target::Proxy(de2));
+        assert!(back.gone_used().is_empty());
     }
 
     #[test]
@@ -729,22 +803,49 @@ mod tests {
     }
 
     #[test]
-    fn merge_removed_even_if_used() {
-        // Решение пользователя 02.12: убранное провайдером удаляется, даже если выбрано в правилах; правило остаётся
-        // без выхода («Нет выхода» — блок), пока не выберут новый.
+    fn merge_gone_used_kept_grey() {
+        // Решение пользователя 03.12 (как на телефоне): убранное провайдером без правил удаляется; выбранное в правилах
+        // остаётся серым («нет в подписке»), окно спрашивает; правил не стало — удаляется.
+        use crate::model::{Port, Target};
         let mut s = with_sub();
-        merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false), ("France", vec![("fr", "203.0.113.5")], false)]));
+        merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1"), ("de2", "203.0.113.2")], false), ("France", vec![("fr", "203.0.113.5")], false)]));
         let fr = s.groups[2].proxies[0].id.clone();
-        s.ports.push(crate::model::Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: crate::model::Target::Proxy(fr.clone()), sites: false });
+        let de2 = s.groups[1].proxies[1].id.clone();
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(fr.clone()), sites: false });
         let m = merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false)]));
-        assert_eq!((m.removed, m.gone), (1, 1));
-        assert!(s.proxy(&fr).is_none(), "сервер удалён");
-        assert!(!s.groups.iter().any(|g| g.name == "France"), "раздела нет — группы нет");
-        assert_eq!(s.ports[0].target, crate::model::Target::Proxy(fr.clone()), "порт остался — без выхода");
-        // Провайдер вернул раздел — тот же сервер получает тот же id: порт снова работает.
+        assert_eq!((m.removed, m.gone), (2, 1));
+        assert!(s.proxy(&de2).is_none(), "без правил — удалён");
+        assert!(s.proxy(&fr).unwrap().gone, "с правилом — серый");
+        assert_eq!(s.group_of(&fr).unwrap().name, "France", "раздел пропал — группа осталась ради правила");
+        assert_eq!(s.gone_used(), std::slice::from_ref(&fr));
+        // Повторное обновление — не считается новым пропажей.
+        let m = merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false)]));
+        assert_eq!((m.removed, m.gone), (0, 0));
+        // Провайдер вернул раздел — тот же сервер снова обычный, группа одна.
         merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false), ("France", vec![("fr", "203.0.113.5")], false)]));
-        assert!(s.proxy(&fr).is_some());
+        assert!(!s.proxy(&fr).unwrap().gone);
         assert_eq!(s.groups.iter().filter(|g| g.name == "France").count(), 1);
+        assert!(s.gone_used().is_empty());
+        // Снова пропал, правило переставили — серый убирается.
+        merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false)]));
+        s.ports[0].target = Target::Direct;
+        s.drop_unused_gone();
+        assert!(s.proxy(&fr).is_none() && !s.groups.iter().any(|g| g.name == "France"));
+    }
+
+    #[test]
+    fn merge_gone_section_with_auto() {
+        use crate::model::{Port, Target};
+        let mut s = with_sub();
+        merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false), ("France", vec![("fr", "203.0.113.5")], true)]));
+        let gid = s.groups[2].id.clone();
+        let auto = auto_id(&gid);
+        s.ports.push(Port { listen: "127.0.0.1".into(), port: 18119, name: String::new(), target: Target::Proxy(auto.clone()), sites: false });
+        let m = merge(&mut s, "sub1", &fetched(vec![("Germany", vec![("de", "203.0.113.1")], false)]));
+        assert_eq!(m.gone, 1);
+        assert!(s.groups.iter().any(|g| g.id == gid && g.proxies.is_empty()), "группа осталась ради «Авто»");
+        assert!(s.auto_group(&auto).is_none(), "серверов нет — «Авто» в блок");
+        assert_eq!(s.gone_used(), [auto]);
     }
 
     #[test]

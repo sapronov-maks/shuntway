@@ -920,3 +920,42 @@ msgstr "Отлавливать подключения"
 
 msgid "Shows the last 50 connections in the log: from where → to where → through what. Kept in memory only, nothing is written to disk. Turning it on or off restarts Xray; after Shuntway restarts it is off."
 msgstr "Показывает в журнале последние 50 подключений: откуда → куда → через что. Только в памяти, на диск ничего не пишется. Включение и выключение перезапускает Xray; после перезапуска Shuntway — выключено."
+
+msgid "ECONOMY"
+msgstr "ЭКОНОМИЯ"
+
+msgid "Economy mode"
+msgstr "Режим экономии"
+
+msgid "Economy mode is on"
+msgstr "Режим экономии включён"
+
+msgid "Nothing in the background: no scheduled checks, updates or \"Auto\". For a laptop on battery."
+msgstr "В фоне ничего: без проверок и обновлений по расписанию и без «Авто». Для ноутбука от батареи."
+
+msgid "Shuntway does nothing by itself: subscriptions update only with the button, \"Auto\" is off everywhere (where it was selected, the server it was on stays), the new version is checked only with the button, connections are not captured. Ports, apps, sites and the VPN exit keep working. Turn any of these on and economy mode turns off; turn it off here and everything is back as before. Lightest of all for the processor is the \"Ports only\" mode."
+msgstr "Shuntway ничего не делает сама: подписки обновляются только кнопкой, «Авто» выключено везде (где оно было выбрано, остаётся сервер, на котором оно было), новая версия ищется только кнопкой, подключения не отлавливаются. Порты, программы, сайты и выход VPN работают как обычно. Включите что-то из этого — режим экономии выключится; выключите его здесь — всё вернётся как было. Легче всего для процессора — режим «Только порты»."
+
+msgid "Check for a new version once a day"
+msgstr "Искать новую версию раз в сутки"
+
+msgid "Choose another exit"
+msgstr "Выбрать другой выход"
+
+msgid "a proxy, a server or \"Auto\" of any group"
+msgstr "прокси, сервер или «Авто» любой группы"
+
+msgid "No rule"
+msgstr "Без правила"
+
+msgid "app and site rules are removed, the port and proxy shortcuts go direct, no VPN exit"
+msgstr "правила программ и сайтов удалятся, порт и ярлыки с прокси — напрямую, выход VPN — не выбран"
+
+msgid "Later"
+msgstr "Позже"
+
+msgid "Check servers after update"
+msgstr "Проверять серверы после обновления"
+
+msgid "Only sections whose \"Auto\" is selected somewhere — the provider may have changed the servers"
+msgstr "Только разделы, чей «Авто» где-то выбран: провайдер мог сменить серверы"
