@@ -421,10 +421,38 @@ pub fn running_installed() -> bool {
     me.parent().is_some_and(|p| p.to_string_lossy().to_lowercase() == dir.to_string_lossy().to_lowercase())
 }
 
-/// Версия программы `exe` (`shuntway.exe --version`), без окна.
+/// Версия программы `exe` (`shuntway.exe --version`), без окна. Не ответила за 3 с (старая версия без
+/// `--version` запустилась как обычное приложение) — завершаем именно этот процесс и считаем версию неизвестной.
 pub fn exe_version(exe: &std::path::Path) -> Option<String> {
-    let out = Command::new(exe).arg("--version").creation_flags(NO_WINDOW).output().ok()?;
-    let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    exe_version_cmd(Command::new(exe).arg("--version"), 3000)
+}
+
+fn exe_version_cmd(cmd: &mut Command, timeout_ms: u32) -> Option<String> {
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Stdio;
+    use windows::Win32::Foundation::WAIT_OBJECT_0;
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(NO_WINDOW)
+        .spawn()
+        .ok()?;
+    let waited = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle() as _), timeout_ms) };
+    if waited != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    child.stdout.take()?.take(128).read_to_end(&mut buf).ok()?;
+    let v = String::from_utf8_lossy(&buf).trim().to_string();
     (!v.is_empty() && v.chars().all(|c| c.is_ascii_digit() || c == '.')).then_some(v)
 }
 
@@ -506,6 +534,25 @@ pub fn create_shortcut(lnk: &std::path::Path, target: &std::path::Path, args: &s
         let file: IPersistFile = link.cast().map_err(|e| e.message())?;
         let l = wide(&lnk.to_string_lossy());
         file.Save(PCWSTR(l.as_ptr()), true).map_err(|e| e.message())
+    }
+}
+
+/// Путь цели ярлыка `.lnk` (что он запускает). Только чтение.
+pub fn shortcut_target(lnk: &std::path::Path) -> Option<std::path::PathBuf> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let l = wide(&lnk.to_string_lossy());
+        file.Load(PCWSTR(l.as_ptr()), STGM(0)).ok()?;
+        let mut buf = [0u16; 1024];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..n]);
+        (!s.is_empty()).then(|| std::path::PathBuf::from(s))
     }
 }
 
@@ -621,5 +668,31 @@ mod tests {
             std::net::IpAddr::V4(x) => !(x.octets()[0] == 198 && (x.octets()[1] & 0xfe) == 18),
             std::net::IpAddr::V6(x) => (x.segments()[0] & 0xffc0) != 0xfe80,
         }));
+    }
+
+    #[test]
+    fn exe_version_parses_and_kills_on_timeout() {
+        let mut fast = std::process::Command::new("cmd");
+        fast.args(["/c", "echo", "0.1.2"]);
+        assert_eq!(super::exe_version_cmd(&mut fast, 3000).as_deref(), Some("0.1.2"));
+
+        let mut slow = std::process::Command::new("ping");
+        slow.args(["-n", "6", "127.0.0.1"]);
+        let t0 = std::time::Instant::now();
+        assert_eq!(super::exe_version_cmd(&mut slow, 200), None);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "процесс должен завершиться по таймауту");
+    }
+
+    #[test]
+    fn shortcut_target_reads_created_lnk() {
+        let dir = std::env::temp_dir().join(format!("sw-lnk-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lnk = dir.join("Test Shuntway.lnk");
+        let me = std::env::current_exe().unwrap();
+        super::create_shortcut(&lnk, &me, "--run \"Test\"", &me, "Test via Shuntway").unwrap();
+        let got = super::shortcut_target(&lnk).expect("цель ярлыка");
+        assert_eq!(got.to_string_lossy().to_lowercase(), me.to_string_lossy().to_lowercase());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

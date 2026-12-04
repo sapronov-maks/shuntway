@@ -48,6 +48,8 @@ static EXE: OnceLock<std::path::PathBuf> = OnceLock::new();
 thread_local! {
     /// Установка в Program Files не удалась — причина для журнала (журнал появляется позже).
     static INSTALL_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Старт в трее (`--tray`) сразу после установки: вопрос «удалить исходный файл» ждёт первого открытия окна.
+    static PENDING_DELETE_SOURCE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 fn offscreen() -> bool {
@@ -194,6 +196,8 @@ thread_local! {
     static TRAY_KEY: RefCell<String> = const { RefCell::new(String::new()) };
     static UI: RefCell<Ui> = RefCell::new(Ui::default());
     static PICK_TIMER: slint::Timer = slint::Timer::default();
+    /// Таймер 2 с для открытого журнала подключений: работает, только пока есть окно и включена запись.
+    static CONN_TIMER: slint::Timer = slint::Timer::default();
 }
 
 fn with_win(f: impl FnOnce(&AppWindow)) {
@@ -584,6 +588,7 @@ fn refresh() {
         a.s.gone_used().into_iter().find(|id| !u.gone_asked.contains(id))
     });
     with_win(|w| fill(w, &a));
+    sync_conn_timer(a.s.capture);
     drop(a);
     if let Some(id) = gone {
         let free = WIN.with(|w| w.borrow().as_ref().is_some_and(|w| w.get_dialog() == 0));
@@ -1472,6 +1477,10 @@ fn on_menu_event(id: &str) {
                 Err(e) => (e, true),
             };
             let _ = slint::invoke_from_event_loop(move || {
+                // Окно закрыто (действие из трея) — открыть, иначе ошибку негде показать.
+                if bad && WIN.with(|w| w.borrow().is_none()) {
+                    show_window();
+                }
                 show_message(msg, bad);
                 refresh();
             });
@@ -1484,22 +1493,40 @@ fn on_menu_event(id: &str) {
             let _ = slint::quit_event_loop();
         }
         _ => {
-            let interception = app().s.mode != Mode::PortsOnly;
-            if id == "retry" {
-                with_helper(interception, || act(|a| a.set_enabled(true)));
-            } else if id == "toggle" {
-                let turning_on = !app().s.enabled;
-                // Состояние читается уже в фоне: окно и трей не ждут, пока идёт перезапуск Xray.
-                with_helper(turning_on && interception, || {
+            #[cfg(windows)]
+            {
+                if id == "retry" {
+                    act(|a| a.set_enabled(true));
+                } else if id == "toggle" {
+                    // Состояние читается уже в фоне: окно и трей не ждут, пока идёт перезапуск Xray.
                     act(|a| {
                         let on = !a.s.enabled;
                         a.set_enabled(on)
-                    })
-                });
-            } else if let Some(m) = id.strip_prefix("mode:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| Mode::ALL.get(i).copied()) {
-                UI.with(|u| u.borrow_mut().pending_mode = None);
-                let needs = m != Mode::PortsOnly && app().s.enabled;
-                with_helper(needs, move || act(move |a| a.set_mode(m)));
+                    });
+                } else if let Some(m) = id.strip_prefix("mode:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| Mode::ALL.get(i).copied()) {
+                    UI.with(|u| u.borrow_mut().pending_mode = None);
+                    act(move |a| a.set_mode(m));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let interception = app().s.mode != Mode::PortsOnly;
+                if id == "retry" {
+                    with_helper(interception, || act(|a| a.set_enabled(true)));
+                } else if id == "toggle" {
+                    let turning_on = !app().s.enabled;
+                    // Состояние читается уже в фоне: окно и трей не ждут, пока идёт перезапуск Xray.
+                    with_helper(turning_on && interception, || {
+                        act(|a| {
+                            let on = !a.s.enabled;
+                            a.set_enabled(on)
+                        })
+                    });
+                } else if let Some(m) = id.strip_prefix("mode:").and_then(|i| i.parse::<usize>().ok()).and_then(|i| Mode::ALL.get(i).copied()) {
+                    UI.with(|u| u.borrow_mut().pending_mode = None);
+                    let needs = m != Mode::PortsOnly && app().s.enabled;
+                    with_helper(needs, move || act(move |a| a.set_mode(m)));
+                }
             }
             // Галочки меню трея переключаются сами — вернуть настоящие после действия.
             TRAY_KEY.with(|k| k.borrow_mut().clear());
@@ -2555,17 +2582,18 @@ fn build_window() -> AppWindow {
         });
     });
     w.on_apply_switch(|| {
-        let (mode_opt, vpn_opt) = {
+        let (mode_opt, vpn_opt, cur_mode) = {
             let a = app();
             let pending = UI.with(|u| u.borrow().pending_mode);
-            win_get(|w| compute_switch(w, &a, pending))
+            let (m, v) = win_get(|w| compute_switch(w, &a, pending));
+            (m, v, a.s.mode)
         };
         if mode_opt.is_none() && vpn_opt.is_none() {
             return;
         }
         UI.with(|u| u.borrow_mut().pending_mode = None);
         let vpn_target = vpn_opt.as_ref().map(|id| Target::Proxy(id.clone()));
-        let needs = mode_opt.unwrap_or_else(|| app().s.mode) != Mode::PortsOnly;
+        let needs = mode_opt.unwrap_or(cur_mode) != Mode::PortsOnly;
         with_helper(needs, move || run_bg_after(move |a| a.switch(mode_opt, vpn_opt), false, move || after_target_selected(vpn_target.as_ref())));
     });
     w.on_set_mode(|i| {
@@ -3869,31 +3897,7 @@ fn build_window() -> AppWindow {
     });
 
     // Журнал
-    w.on_capture_set(|on| {
-        let r = app().set_capture(on);
-        if let Err(e) = r {
-            show_message(e, true);
-        }
-        // Пока подключения отлавливаются — открытый журнал раз в 2 с подтягивает новые строки; выключено — таймера нет.
-        thread_local!(static CONN_TIMER: slint::Timer = slint::Timer::default());
-        let on = engine::try_app().is_some_and(|a| a.s.capture);
-        CONN_TIMER.with(|t| {
-            if !on {
-                t.stop();
-            } else if !t.running() {
-                t.start(slint::TimerMode::Repeated, Duration::from_secs(2), || {
-                    with_win(|w| {
-                        if w.get_page() == 3 && w.get_settings_page() == 2 && w.window().is_visible() {
-                            if let Some(a) = engine::try_app() {
-                                fill_log(w, &a);
-                            }
-                        }
-                    });
-                });
-            }
-        });
-        refresh();
-    });
+    w.on_capture_set(|on| act(move |a| a.set_capture(on).map(|_| String::new())));
     w.on_log_copy(|| {
         let a = app();
         let mut lines = a.log.tail(500);
@@ -3926,14 +3930,50 @@ fn build_window() -> AppWindow {
             with_win(|w| w.set_confirm_ok_text(ss(t!("Quit", "Выйти"))));
             return slint::CloseRequestResponse::KeepWindowShown;
         }
-        // Закрытое окно уничтожается — в трее остаются только иконка и Xray; «Указать окно» больше не ждёт.
+        // Закрытое окно уничтожается — в трее остаются только иконка и Xray; таймеры окна останавливаются.
         PICK_TIMER.with(|t| t.stop());
+        CONN_TIMER.with(|t| t.stop());
         slint::Timer::single_shot(Duration::from_millis(50), || {
             WIN.with(|w| w.borrow_mut().take());
+            CONN_TIMER.with(|t| t.stop());
         });
         slint::CloseRequestResponse::HideWindow
     });
     w
+}
+
+/// Таймер 2 с для открытого журнала подключений: работает, только пока есть окно и включена запись.
+fn sync_conn_timer(capture: bool) {
+    let want = capture && WIN.with(|w| w.borrow().is_some());
+    CONN_TIMER.with(|t| {
+        if !want {
+            t.stop();
+        } else if !t.running() {
+            t.start(slint::TimerMode::Repeated, Duration::from_secs(2), || {
+                with_win(|w| {
+                    if w.get_page() == 3 && w.get_settings_page() == 2 && w.window().is_visible() {
+                        if let Some(a) = engine::try_app() {
+                            fill_log(w, &a);
+                        }
+                    }
+                });
+            });
+        }
+    });
+}
+
+#[cfg(windows)]
+fn open_delete_source(src: std::path::PathBuf) {
+    let dir = winsys::install_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    open_confirm(
+        tf!(
+            "Shuntway is installed to {dir}; shortcuts are on the desktop and in the Start menu. The downloaded file {} is no longer needed — delete it?",
+            "Shuntway установлена в {dir}, ярлыки — на рабочем столе и в меню «Пуск». Скачанный файл {} больше не нужен — удалить его?",
+            src.display()
+        ),
+        Ctx::DeleteSource(src),
+    );
+    with_win(|w| w.set_confirm_ok_text(ss(t!("Delete", "Удалить"))));
 }
 
 /// Галочки «Автозапуск» и «Защита от утечек» — по Windows (задачу и фильтры могли снять вручную). Один запрос
@@ -3970,6 +4010,14 @@ fn show_window() {
     if !exists {
         let w = build_window();
         WIN.with(|x| *x.borrow_mut() = Some(w));
+    }
+    #[cfg(windows)]
+    if win_get(|w| w.get_dialog() == 0) {
+        if let Some(src) = PENDING_DELETE_SOURCE.with(|p| p.borrow_mut().take()) {
+            if src.is_file() {
+                open_delete_source(src);
+            }
+        }
     }
     TRAY_KEY.with(|k| k.borrow_mut().clear());
     refresh();
@@ -4194,7 +4242,13 @@ fn main() {
     // Копия не из Program Files (скачанный файл): установленная той же версии или новее — запустить её; иначе — с
     // правами администратора поставить себя туда (ярлыки на рабочем столе и в «Пуск») и запустить установленную.
     // Так программу с правами администратора и её Xray не подменить программой без прав (файлы — в Program Files).
-    if let Some(dir) = winsys::install_dir().filter(|_| !winsys::running_installed() && !args.iter().any(|a| a == "--portable")) {
+    // Служебные и тестовые запуски (`--portable`, `--unblock`, `--offscreen`, `--shot=`, `--installed-from=`) не устанавливают.
+    let skip_install = args.iter().any(|a| {
+        matches!(a.as_str(), "--portable" | "--unblock" | "--offscreen")
+            || a.starts_with("--shot=")
+            || a.starts_with("--installed-from=")
+    });
+    if let Some(dir) = winsys::install_dir().filter(|_| !winsys::running_installed() && !skip_install) {
         let target = dir.join("shuntway.exe");
         let pass: Vec<&String> = args.iter().filter(|a| a.as_str() != "--elevated").collect();
         let installed = target.is_file().then(|| winsys::exe_version(&target)).flatten();
@@ -4281,22 +4335,20 @@ fn main() {
     if let Some(e) = INSTALL_ERROR.with(|x| x.borrow_mut().take()) {
         app().log.push(tf!("not installed to Program Files: {e}", "не установилась в Program Files: {e}"));
     }
-    // Только что установлена из скачанного файла: автозапуск — на установленную копию; исходный файл — удалить?
+    // Только что установлена из скачанного файла: автозапуск и «Ярлыки с прокси» — на установленную копию;
+    // затем предложить удалить исходный файл (при старте в трее — при первом открытии окна).
     if let Some(src) = std::env::args().find_map(|a| a.strip_prefix("--installed-from=").map(std::path::PathBuf::from)) {
         if app().s.start.autostart {
             act(|a| a.set_autostart(true).map(|_| String::new()));
         }
+        app().retarget_shortcuts(&src);
         let dir = winsys::install_dir().map(|d| d.display().to_string()).unwrap_or_default();
         app().log.push(tf!("installed to {dir}", "установлена в {dir}"));
-        open_confirm(
-            tf!(
-                "Shuntway is installed to {dir}; shortcuts are on the desktop and in the Start menu. The downloaded file {} is no longer needed — delete it?",
-                "Shuntway установлена в {dir}, ярлыки — на рабочем столе и в меню «Пуск». Скачанный файл {} больше не нужен — удалить его?",
-                src.display()
-            ),
-            Ctx::DeleteSource(src),
-        );
-        with_win(|w| w.set_confirm_ok_text(ss(t!("Delete", "Удалить"))));
+        if WIN.with(|w| w.borrow().is_some()) {
+            open_delete_source(src);
+        } else {
+            PENDING_DELETE_SOURCE.with(|p| *p.borrow_mut() = Some(src));
+        }
     }
     // Служебное: `--shot=путь.bmp [--page=N] [--settings-page=N] [--dialog=N]` — снимок окна для проверки вида.
     if let Some(path) = std::env::args().find_map(|a| a.strip_prefix("--shot=").map(String::from)) {

@@ -1564,12 +1564,49 @@ impl App {
         }
         let (Some(p), Some(l)) = (new, new.and_then(|p| p.launch.as_ref())) else { return Ok(false) };
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
-        let desc = tf!("{} via Shuntway", "{} через Shuntway", p.name);
         for f in &want {
-            sys::create_shortcut(f, &me, &format!("--run \"{}\"", p.name), Path::new(&l.exe), &desc)?;
+            Self::write_shortcut(f, &me, p, l)?;
         }
         self.log.push(tf!("shortcut \"{} Shuntway\" created", "ярлык «{} Shuntway» создан", p.name));
         Ok(!want.is_empty())
+    }
+
+    fn write_shortcut(lnk: &Path, me: &Path, p: &Program, l: &Launch) -> Result<(), String> {
+        let desc = tf!("{} via Shuntway", "{} через Shuntway", p.name);
+        sys::create_shortcut(lnk, me, &format!("--run \"{}\"", p.name), Path::new(&l.exe), &desc)
+    }
+
+    /// После установки в Program Files: перенаправить существующие «Ярлыки с прокси», указывающие на прежний exe,
+    /// на установленный exe (имена, аргументы и иконки те же).
+    #[cfg(windows)]
+    pub fn retarget_shortcuts(&mut self, old_exe: &Path) -> usize {
+        if cfg!(test) {
+            return 0;
+        }
+        let Ok(me) = std::env::current_exe() else { return 0 };
+        let norm = |p: &Path| {
+            std::fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().trim_start_matches(r"\\?\").to_lowercase())
+                .unwrap_or_else(|_| p.to_string_lossy().to_lowercase())
+        };
+        let old = norm(old_exe);
+        let mut count = 0;
+        for p in self.s.programs.clone() {
+            let Some(l) = &p.launch else { continue };
+            for f in Self::launch_lnks(&p) {
+                if !f.is_file() || !sys::shortcut_target(&f).is_some_and(|t| norm(&t) == old) {
+                    continue;
+                }
+                match Self::write_shortcut(&f, &me, &p, l) {
+                    Ok(()) => count += 1,
+                    Err(e) => self.log.push(tf!("shortcut \"{} Shuntway\" not updated: {e}", "ярлык «{} Shuntway» не обновился: {e}", p.name)),
+                }
+            }
+        }
+        if count > 0 {
+            self.log.push(tf!("proxy shortcuts updated: {count}", "обновлено ярлыков с прокси: {count}"));
+        }
+        count
     }
 
     /// «Пересоздать ярлык» в меню программы (удалили ярлык, сменилась папка Shuntway).
