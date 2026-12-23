@@ -505,6 +505,7 @@ impl XrayOutbound {
     pub fn with_tag(&self, tag: &str) -> Value {
         let mut o = self.outbound.clone();
         flatten_settings(&mut o);
+        native_multiplex(&mut o);
         o["tag"] = Value::String(tag.to_string());
         o
     }
@@ -530,6 +531,33 @@ fn flatten_settings(o: &mut Value) {
         settings.remove(key);
         settings.extend(flat);
     }
+}
+
+/// `mux` из подписки → ещё и `settings.multiplex`: Xray 26.12.22 прежний `mux` молча пропускает, 26.11.9 не знает нового.
+/// Формат на проводе один. Только VLESS и VMess; с Vision (`flow`) не переводим — остаётся, как было.
+fn native_multiplex(o: &mut Value) {
+    if !matches!(o["protocol"].as_str(), Some("vless" | "vmess")) || o["mux"]["enabled"] != true {
+        return;
+    }
+    let mux = o["mux"].clone();
+    let Some(settings) = o.get_mut("settings").and_then(Value::as_object_mut) else { return };
+    if settings.contains_key("multiplex") || settings.get("flow").and_then(Value::as_str).is_some_and(|f| !f.is_empty()) {
+        return;
+    }
+    // Прежний `concurrency`: 0 или нет — 8, меньше нуля — TCP без Mux.
+    let tcp = match mux["concurrency"].as_i64().unwrap_or(0) {
+        0 => 8,
+        n => n.clamp(0, 128),
+    };
+    let udp = mux["xudpConcurrency"].as_i64().unwrap_or(0).clamp(0, 1024);
+    if tcp == 0 && udp == 0 {
+        return;
+    }
+    let mut m = serde_json::json!({ "maxInnerConns": tcp, "xudpMaxInnerConns": udp });
+    if let Some(mode) = mux["xudpProxyUDP443"].as_str().filter(|x| !x.is_empty()) {
+        m["xudpProxyUDP443"] = mode.into();
+    }
+    settings.insert("multiplex".into(), m);
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -1253,6 +1281,21 @@ mod tests {
         ] {
             assert_eq!(settings(json!({ "protocol": "vless", "settings": same.clone() })), same);
         }
+    }
+
+    /// `mux` подписки переводится в `settings.multiplex`; выключенный, с Vision и у других протоколов — нет.
+    #[test]
+    fn provider_mux_is_native() {
+        let plex = |o: Value| XrayOutbound::from_provider(&o).unwrap().with_tag("t")["settings"].get("multiplex").cloned();
+        let out = |protocol: &str, flow: &str, mux: Value| json!({ "protocol": protocol, "settings": { "address": "a.example.org", "port": 443, "id": "I", "flow": flow }, "mux": mux });
+        assert_eq!(plex(out("vless", "", json!({ "enabled": true }))), Some(json!({ "maxInnerConns": 8, "xudpMaxInnerConns": 0 })));
+        assert_eq!(
+            plex(out("vmess", "", json!({ "enabled": true, "concurrency": -1, "xudpConcurrency": 16, "xudpProxyUDP443": "reject" }))),
+            Some(json!({ "maxInnerConns": 0, "xudpMaxInnerConns": 16, "xudpProxyUDP443": "reject" }))
+        );
+        assert_eq!(plex(out("vless", "", json!({ "enabled": false, "concurrency": 8 }))), None);
+        assert_eq!(plex(out("vless", "xtls-rprx-vision", json!({ "enabled": true }))), None);
+        assert_eq!(plex(out("trojan", "", json!({ "enabled": true }))), None);
     }
 
     fn http(addr: &str, port: u16) -> ProxyKind {

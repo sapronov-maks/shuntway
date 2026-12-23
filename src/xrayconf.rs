@@ -202,7 +202,9 @@ fn vless_outbound(tag: &str, v: &Vless) -> Value {
     settings["port"] = json!(v.port);
     let mut out = json!({ "tag": tag, "protocol": "vless", "settings": settings, "streamSettings": stream });
     if v.mux {
+        // Xray 26.12.22 прежний `mux` молча пропускает и читает `settings.multiplex`; 26.11.9 — наоборот. Пишем оба.
         out["mux"] = json!({ "enabled": true, "concurrency": 8, "xudpConcurrency": 16, "xudpProxyUDP443": "reject" });
+        out["settings"]["multiplex"] = json!({ "maxInnerConns": 8, "xudpMaxInnerConns": 16, "xudpProxyUDP443": "reject" });
     }
     out
 }
@@ -498,7 +500,11 @@ pub mod tests {
 
     /// Конфиг принимают все версии Xray из `test_xrays`.
     pub fn assert_accepted(name: &str, config: &Value) {
-        for (i, xray) in test_xrays().iter().enumerate() {
+        let xrays = test_xrays();
+        if xrays.is_empty() {
+            eprintln!("{name}: Xray не найден, конфиг живым Xray НЕ проверен (задайте SW_TEST_XRAY)");
+        }
+        for (i, xray) in xrays.iter().enumerate() {
             let f = std::env::temp_dir().join(format!("shuntway-test-{}-{name}-{i}.json", std::process::id()));
             std::fs::write(&f, serde_json::to_string_pretty(config).unwrap()).unwrap();
             let out = std::process::Command::new(xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
@@ -979,6 +985,30 @@ pub mod tests {
             assert!(o["settings"]["address"].is_string(), "{name}: {o}");
             assert!(o["settings"].get("vnext").is_none() && o["settings"].get("servers").is_none(), "{name}: {o}");
             assert_accepted(name, &c);
+        }
+    }
+
+    /// Mux: и прежняя запись (26.11.9), и новая (26.12.22); конфиг принимают обе версии.
+    #[test]
+    fn vless_mux() {
+        let mut v = Vless { address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(), security: "tls".into(), sni: "example.org".into(), ..Default::default() };
+        assert!(vless_outbound("t", &v)["settings"].get("multiplex").is_none());
+        v.mux = true;
+        let o = vless_outbound("t", &v);
+        assert_eq!(o["mux"]["concurrency"], 8);
+        assert_eq!(o["settings"]["multiplex"]["maxInnerConns"], 8);
+        assert_eq!(o["settings"]["multiplex"]["xudpMaxInnerConns"], 16);
+        let provider = XrayOutbound::from_provider(&json!({
+            "protocol": "vmess", "mux": { "enabled": true, "concurrency": -1, "xudpConcurrency": 16 },
+            "settings": { "vnext": [{ "address": "203.0.113.11", "port": 443, "users": [{ "id": "11111111-2222-3333-4444-555555555555", "security": "auto" }] }] },
+            "streamSettings": { "network": "tcp", "security": "tls", "tlsSettings": { "serverName": "example.org" } }
+        })).unwrap();
+        for (name, kind) in [("mux", ProxyKind::Vless(v)), ("mux-provider", ProxyKind::Xray(provider))] {
+            let mut s = Settings::first_run();
+            s.mode = Mode::PortsOnly;
+            s.groups[0].proxies.push(Proxy { id: "v".into(), name: String::new(), kind, check: None, gone: false });
+            s.ports.push(Port { listen: "127.0.0.1".into(), port: 18118, name: "t".into(), target: Target::Proxy("v".into()), sites: false });
+            assert_accepted(name, &full_config(&s, Caps::default(), &[]));
         }
     }
 
