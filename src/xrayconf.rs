@@ -196,11 +196,11 @@ fn vless_outbound(tag: &str, v: &Vless) -> Value {
     if v.fragment && matches!(v.security.as_str(), "reality" | "tls") {
         stream["finalmask"] = fragment_mask();
     }
-    let mut out = json!({
-        "tag": tag, "protocol": "vless",
-        "settings": { "vnext": [{ "address": v.address, "port": v.port, "users": [user] }] },
-        "streamSettings": stream
-    });
+    // Сервер — прямо в `settings`: прежнюю запись (`vnext`, `servers`) Xray 26.12.22 не принимает.
+    let mut settings = user;
+    settings["address"] = json!(v.address);
+    settings["port"] = json!(v.port);
+    let mut out = json!({ "tag": tag, "protocol": "vless", "settings": settings, "streamSettings": stream });
     if v.mux {
         out["mux"] = json!({ "enabled": true, "concurrency": 8, "xudpConcurrency": 16, "xudpProxyUDP443": "reject" });
     }
@@ -218,11 +218,12 @@ pub fn proxy_outbound(tag: &str, kind: &ProxyKind) -> Value {
         ProxyKind::Xray(x) => x.with_tag(tag),
         ProxyKind::Http(p) | ProxyKind::Socks(p) => {
             let proto = if matches!(kind, ProxyKind::Http(_)) { "http" } else { "socks" };
-            let mut server = json!({ "address": p.address, "port": p.port });
+            let mut settings = json!({ "address": p.address, "port": p.port });
             if !p.user.is_empty() {
-                server["users"] = json!([{ "user": p.user, "pass": p.pass }]);
+                settings["user"] = json!(p.user);
+                settings["pass"] = json!(p.pass);
             }
-            let mut o = json!({ "tag": tag, "protocol": proto, "settings": { "servers": [server] } });
+            let mut o = json!({ "tag": tag, "protocol": proto, "settings": settings });
             if p.tls {
                 o["streamSettings"] = json!({ "security": "tls", "tlsSettings": { "serverName": if p.sni.is_empty() { &p.address } else { &p.sni } } });
             }
@@ -483,6 +484,28 @@ pub mod tests {
 
     fn http(addr: &str, port: u16) -> ProxyKind {
         ProxyKind::Http(ProxyServer { address: addr.into(), port, user: "u".into(), pass: "p".into(), ..Default::default() })
+    }
+
+    /// Версии Xray для проверок `run -test`: из `SW_TEST_XRAY` (пути через `;`), иначе — установленные на Windows.
+    /// Ни одной нет — проверка пропускается.
+    pub fn test_xrays() -> Vec<std::path::PathBuf> {
+        let list = std::env::var("SW_TEST_XRAY").unwrap_or_else(|_| {
+            let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
+            ["26.11.9", "26.12.22"].map(|v| format!(r"{local}\Shuntway\core\{v}\xray.exe")).join(";")
+        });
+        list.split(';').map(std::path::PathBuf::from).filter(|p| p.is_file()).collect()
+    }
+
+    /// Конфиг принимают все версии Xray из `test_xrays`.
+    pub fn assert_accepted(name: &str, config: &Value) {
+        for (i, xray) in test_xrays().iter().enumerate() {
+            let f = std::env::temp_dir().join(format!("shuntway-test-{}-{name}-{i}.json", std::process::id()));
+            std::fs::write(&f, serde_json::to_string_pretty(config).unwrap()).unwrap();
+            let out = std::process::Command::new(xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
+            let _ = std::fs::remove_file(&f);
+            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && text.contains("Configuration OK"), "{name}, {}: {text}", xray.display());
+        }
     }
 
     pub fn sample() -> Settings {
@@ -758,16 +781,7 @@ pub mod tests {
         // Без правил сайтов в «Порты и программы» DNS не трогается.
         s.sites.clear();
         assert!(!s.needs_dns());
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let xray = std::path::PathBuf::from(format!(r"{local}\Shuntway\core\26.11.9\xray.exe"));
-        if xray.exists() {
-            let f = std::env::temp_dir().join("shuntway-dns-config.json");
-            std::fs::write(&f, serde_json::to_string_pretty(&c).unwrap()).unwrap();
-            let out = std::process::Command::new(&xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
-            let _ = std::fs::remove_file(&f);
-            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-            assert!(text.contains("Configuration OK"), "{text}");
-        }
+        assert_accepted("dns", &c);
     }
 
     /// «Всё через VPN»: соединение программы ровно на сервер и порт выхода VPN — прямо на него (через себя же
@@ -926,25 +940,45 @@ pub mod tests {
     /// Проверка живым Xray (`run -test`, без запуска). Пропускается, если Xray нет.
     #[test]
     fn xray_accepts_config() {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let candidates = [
-            format!(r"{local}\Shuntway\core\26.11.9\xray.exe"),
-            format!(r"{local}\Shuntway\core\26.10.31\xray.exe"),
-            r"C:\Users\u\Apps\xray\xray.exe".to_string(),
-        ];
-        let Some(xray) = candidates.iter().map(std::path::PathBuf::from).find(|p| p.exists()) else { return };
-        let dir = std::env::temp_dir().join("shuntway-test");
-        std::fs::create_dir_all(&dir).unwrap();
         for mode in Mode::ALL {
             let mut s = sample();
             s.mode = mode;
             for (i, caps) in [Caps { ipv6: true }, Caps::default()].into_iter().enumerate() {
-                let f = dir.join(format!("{mode:?}-{i}.json"));
-                std::fs::write(&f, serde_json::to_string_pretty(&full_config(&s, caps, &[])).unwrap()).unwrap();
-                let out = std::process::Command::new(&xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
-                let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-                assert!(text.contains("Configuration OK"), "{mode:?}/{i}: {text}");
+                assert_accepted(&format!("{mode:?}-{i}"), &full_config(&s, caps, &[]));
             }
+        }
+    }
+
+    /// Обычные прокси и серверы подписок в прежней записи (`vnext`, `servers`): новый Xray принимает только плоскую.
+    #[test]
+    fn xray_accepts_servers() {
+        let server = |proto: &str, settings: Value| {
+            ProxyKind::Xray(crate::model::XrayOutbound::from_provider(&json!({ "protocol": proto, "settings": settings })).unwrap())
+        };
+        // Внутренняя сеть: VLESS без TLS на внешний адрес Xray не принимает.
+        let id = "11111111-2222-3333-4444-555555555555";
+        let plain = ProxyServer { address: "203.0.113.10".into(), port: 8001, user: "u".into(), pass: "p".into(), ..Default::default() };
+        let kinds = [
+            ("http", ProxyKind::Http(plain.clone())),
+            ("socks", ProxyKind::Socks(plain)),
+            ("sub-vless", server("vless", json!({ "vnext": [{ "address": "192.168.0.10", "port": 443, "users": [{ "id": id, "encryption": "none" }] }] }))),
+            ("sub-vmess", server("vmess", json!({ "vnext": [{ "address": "192.168.0.10", "port": 443, "users": [{ "id": id, "security": "auto" }] }] }))),
+            ("sub-trojan", server("trojan", json!({ "servers": [{ "address": "192.168.0.10", "port": 443, "password": "p" }] }))),
+            ("sub-ss", server("shadowsocks", json!({ "servers": [{ "address": "192.168.0.10", "port": 443, "method": "aes-128-gcm", "password": "p" }] }))),
+            ("sub-http", server("http", json!({ "servers": [{ "address": "192.168.0.10", "port": 8001, "users": [{ "user": "u", "pass": "p" }] }] }))),
+            ("sub-socks", server("socks", json!({ "servers": [{ "address": "192.168.0.10", "port": 8001 }] }))),
+            ("sub-flat", server("vless", json!({ "address": "192.168.0.10", "port": 443, "id": id, "encryption": "none" }))),
+        ];
+        for (name, kind) in kinds {
+            let mut s = Settings::first_run();
+            s.mode = Mode::PortsOnly;
+            s.groups[0].proxies.push(Proxy { id: "v".into(), name: String::new(), kind, check: None, gone: false });
+            s.ports.push(Port { listen: "127.0.0.1".into(), port: 18118, name: "t".into(), target: Target::Proxy("v".into()), sites: false });
+            let c = full_config(&s, Caps::default(), &[]);
+            let o = c["outbounds"].as_array().unwrap().iter().find(|o| o["tag"] == "v").unwrap();
+            assert!(o["settings"]["address"].is_string(), "{name}: {o}");
+            assert!(o["settings"].get("vnext").is_none() && o["settings"].get("servers").is_none(), "{name}: {o}");
+            assert_accepted(name, &c);
         }
     }
 
@@ -961,11 +995,11 @@ pub mod tests {
     #[test]
     fn vless_outbound_encryption() {
         let mut v = Vless { address: "203.0.113.10".into(), port: 443, id: "11111111-2222-3333-4444-555555555555".into(), security: "none".into(), ..Default::default() };
-        assert_eq!(vless_outbound("t", &v)["settings"]["vnext"][0]["users"][0]["encryption"], "none");
+        assert_eq!(vless_outbound("t", &v)["settings"]["encryption"], "none");
         v.encryption = "none".into();
-        assert_eq!(vless_outbound("t", &v)["settings"]["vnext"][0]["users"][0]["encryption"], "none");
+        assert_eq!(vless_outbound("t", &v)["settings"]["encryption"], "none");
         v.encryption = "mlkem768x25519plus.native.0rtt.TESTKEY".into();
-        assert_eq!(vless_outbound("t", &v)["settings"]["vnext"][0]["users"][0]["encryption"], "mlkem768x25519plus.native.0rtt.TESTKEY");
+        assert_eq!(vless_outbound("t", &v)["settings"]["encryption"], "mlkem768x25519plus.native.0rtt.TESTKEY");
     }
 
     #[test]
@@ -1048,11 +1082,7 @@ pub mod tests {
 
     #[test]
     fn xray_accepts_vless_variants() {
-        let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
-        let xray = std::path::PathBuf::from(format!(r"{local}\Shuntway\core\26.11.9\xray.exe"));
-        if !xray.exists() {
-            return;
-        }
+        let Some(xray) = test_xrays().into_iter().next() else { return };
         // Выход `xray mldsa65` (одноразовый тестовый ключ, не боевой).
         let mldsa = std::process::Command::new(&xray).arg("mldsa65").output().unwrap();
         let verify = String::from_utf8_lossy(&mldsa.stdout)
@@ -1103,21 +1133,13 @@ pub mod tests {
             }),
         ];
 
-        let dir = std::env::temp_dir().join("shuntway-vless-test");
-        std::fs::create_dir_all(&dir).unwrap();
         for (name, v) in cases {
             let mut s = Settings::first_run();
             s.mode = Mode::PortsOnly;
             s.groups[0].proxies.push(Proxy { id: "v".into(), name: String::new(), kind: ProxyKind::Vless(v), check: None, gone: false });
             s.ports.push(Port { listen: "127.0.0.1".into(), port: 18118, name: "t".into(), target: Target::Proxy("v".into()), sites: false });
-            let f = dir.join(format!("{name}.json"));
-            std::fs::write(&f, serde_json::to_string_pretty(&full_config(&s, Caps::default(), &[])).unwrap()).unwrap();
-            let out = std::process::Command::new(&xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
-            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-            println!("=== {name} ===\n{}", text.trim());
-            assert!(out.status.success() && text.contains("Configuration OK"), "{name}: {text}");
+            assert_accepted(name, &full_config(&s, Caps::default(), &[]));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -504,8 +504,31 @@ impl XrayOutbound {
     /// Выход для конфига с нашим тегом.
     pub fn with_tag(&self, tag: &str) -> Value {
         let mut o = self.outbound.clone();
+        flatten_settings(&mut o);
         o["tag"] = Value::String(tag.to_string());
         o
+    }
+}
+
+/// Прежняя запись сервера (`settings.vnext[0].users[0]`, `settings.servers[0]`) → нынешняя, прямо в `settings`: Xray
+/// 26.12.22 прежнюю не принимает, 26.11.9 понимает обе. Подписки присылают и ту, и другую. Серверов или
+/// пользователей не ровно один — не трогаем: Xray сам назовёт ошибку.
+fn flatten_settings(o: &mut Value) {
+    let Some(settings) = o.get_mut("settings").and_then(Value::as_object_mut) else { return };
+    for key in ["vnext", "servers"] {
+        let Some([Value::Object(server)]) = settings.get(key).and_then(Value::as_array).map(Vec::as_slice) else { continue };
+        let mut flat = server.clone();
+        match flat.remove("users") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(users)) => match users.as_slice() {
+                [] => {}
+                [Value::Object(user)] => flat.extend(user.clone()),
+                _ => continue,
+            },
+            Some(_) => continue,
+        }
+        settings.remove(key);
+        settings.extend(flat);
     }
 }
 
@@ -1210,6 +1233,27 @@ mod legacy {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Прежняя запись сервера → плоская; остальные поля `settings` на месте; неоднозначная — как была.
+    #[test]
+    fn server_entry_is_flattened() {
+        let settings = |o: Value| XrayOutbound::from_provider(&o).unwrap().with_tag("t")["settings"].clone();
+        assert_eq!(
+            settings(json!({ "protocol": "vless", "settings": { "vnext": [{ "address": "a.example.org", "port": 443, "users": [{ "id": "I", "flow": "F" }] }] } })),
+            json!({ "address": "a.example.org", "port": 443, "id": "I", "flow": "F" })
+        );
+        assert_eq!(
+            settings(json!({ "protocol": "http", "settings": { "headers": { "A": "b" }, "servers": [{ "address": "a.example.org", "port": 1, "users": [] }] } })),
+            json!({ "headers": { "A": "b" }, "address": "a.example.org", "port": 1 })
+        );
+        for same in [
+            json!({ "address": "a.example.org", "port": 443, "id": "I" }),
+            json!({ "servers": [{ "address": "a.example.org", "port": 1 }, { "address": "b.example.org", "port": 1 }] }),
+            json!({ "vnext": [{ "address": "a.example.org", "port": 1, "users": [{ "id": "I" }, { "id": "J" }] }] }),
+        ] {
+            assert_eq!(settings(json!({ "protocol": "vless", "settings": same.clone() })), same);
+        }
+    }
 
     fn http(addr: &str, port: u16) -> ProxyKind {
         ProxyKind::Http(ProxyServer { address: addr.into(), port, user: "u".into(), pass: "p@ss:1".into(), ..Default::default() })
