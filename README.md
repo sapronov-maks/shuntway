@@ -2,12 +2,13 @@
 
 **English** · [Русский](README.ru.md)
 
-A lightweight Windows app on top of [Xray-core](https://github.com/XTLS/Xray-core): every consumer (a local port,
-an app, a website or the whole computer) gets its own exit. An exit is a proxy (HTTP, HTTPS, SOCKS5, VLESS) or
-a direct connection. Only what you choose goes through a proxy; everything else goes direct.
+A lightweight app for Windows and Linux on top of [Xray-core](https://github.com/XTLS/Xray-core): every consumer
+(a local port, an app, a website or the whole computer) gets its own exit. An exit is a proxy (HTTP, HTTPS, SOCKS5,
+VLESS), a server from your provider's subscription or a direct connection. Only what you choose goes through a proxy;
+everything else goes direct.
 
-The interface is in English and Russian. By default it follows the Windows language, and you can switch it in
-Settings → General.
+The interface is in English and Russian. By default it follows the system language, and you can switch it in
+Settings → General. On Linux Shuntway runs with a window or, on a server, without one.
 
 ![Exits: proxies with exit IP, country and latency](screenshots/exits-en.png)
 
@@ -16,13 +17,13 @@ Settings → General.
 - **Ports**: local proxy ports (HTTP and SOCKS5), each one sending traffic to its own exit. Point a browser or any
   app with proxy settings at a port.
 - **Apps**: route a program through an exit without touching its settings. You can pick it from running
-  programs, click its window or browse to its `.exe`. The whole program folder is caught, so its helper
-  processes go the same way. The cost: Windows routes traffic by address, not by program, so while the list has
+  programs, click its window (Windows only) or browse to its file. The whole program folder is caught, so its helper
+  processes go the same way. The cost: the system routes traffic by address, not by program, so while the list has
   any apps, all of the computer's traffic goes through Xray (extra load; VPNs of other programs do not work). If a
   program supports a proxy, point it at a Shuntway port instead; interception is for games, launchers and
   programs without proxy settings.
-  **Proxy shortcut** (the second way, "How to run" when adding an app): the "<app> Shuntway" shortcut on the
-  desktop starts the app with the proxy of its own port at once — no interception, no load, in any mode. The app
+  **Proxy shortcut** (Windows only; the second way, "How to run" when adding an app): the "<app> Shuntway" shortcut
+  on the desktop starts the app with the proxy of its own port at once — no interception, no load, in any mode. The app
   gets `HTTP(S)_PROXY`, `ALL_PROXY` and similar variables (its helper processes inherit them), and Electron or
   Chromium apps also get proxy flags. It starts without admin rights; if Shuntway is off, it offers to turn it on
   first. Fits console tools and Electron/Chromium apps (VS Code, Discord and the like); games, Steam, Battle.net,
@@ -44,8 +45,17 @@ Settings → General.
   parameter). Check them with a button: latency, exit IP and country. VLESS supports Reality or TLS, TCP with
   Vision or Mux, XHTTP (including `extra`), WebSocket and gRPC. A SOCKS5 proxy can have **Block UDP** for servers
   without UDP: as with HTTP proxies, UDP is blocked at once and never goes direct.
+- **Subscriptions**: **+ Add proxy** → the **Subscription** tab, paste your provider's link. The servers appear in
+  groups, as the provider arranged them. Shuntway reads lists of links and full Xray configs (JSON); servers from
+  such configs are used as they are, so VMess, Trojan and Shadowsocks work too. Subscriptions update as often as the
+  provider asks (once a day if it does not say), at your own interval or only by hand. Many providers limit the
+  number of devices, so Shuntway sends them a device ID: a hash of the system's ID, which you can replace with your own.
+- **Auto**: an exit that keeps the best server of a group. While Auto is selected somewhere, Shuntway checks the group
+  every 15 minutes (you can change the interval or turn the checks off) and switches when the current server stops
+  responding, or also to a noticeably faster one if you allow it. When the network changes and after sleep it checks
+  only the current server. **Change Auto server** in the tray menu switches by hand.
 - **Leak protection** comes in two parts, both made of Windows Filtering Platform filters (the Windows firewall
-  rules are never changed):
+  rules are never changed; on Linux these are nftables rules, see below):
   - **temporary**: always on by itself while an interception mode runs. In "All…" modes only Xray reaches the
     internet; in "Ports and apps" with sites, DNS goes only through Shuntway. It lives only while Shuntway runs:
     on exit, crash, restart or power failure Windows removes it by itself;
@@ -56,7 +66,10 @@ Settings → General.
   Nothing is installed until you click **Check for updates**, which installs everything new at once: Xray is
   checked against your settings first, and Shuntway replaces its exe (on Linux — its AppImage) and restarts. Every
   download is verified by its SHA-256 checksum. The previous Xray version is kept for rollback, and only two versions are kept.
-- **Quiet**: apart from that daily check, nothing runs in the background.
+- **Quiet**: in the background Shuntway does only what is described above: the daily version check, subscription
+  updates and Auto checks. No subscriptions and no Auto selected means only the version check, and it can be turned
+  off too. **Economy mode** (Settings → General) turns all of this off with one switch, for a laptop on battery: where
+  Auto was selected, its current server stays. Turn it off, and everything is back as before.
 - Windows settings are left as they are: proxy, WinHTTP, adapter DNS, firewall rules. Temporary protection and
   site routes into the interception adapter exist only while Shuntway runs.
 
@@ -67,6 +80,8 @@ Settings → General.
 Screenshots use example addresses (203.0.113.x, 198.51.100.x).
 
 ## Install
+
+### Windows
 
 1. Download `shuntway.exe` from the [latest release](https://github.com/sapronov-maks/shuntway/releases/latest).
 2. Run it and allow administrator rights (modes that intercept apps need them). The file is not code-signed, so
@@ -109,16 +124,32 @@ turn off **Settings → General → Leak protection → Permanent protection**. 
    that is how the desktop shows the Shuntway icon on the window. Moved the AppImage — the next start fixes the path
    there and in autostart.
 
+Not available on Linux: proxy shortcuts and picking an app by clicking its window.
+
 Settings are in `~/.config/shuntway`, Xray in `~/.local/share/shuntway`. Interception, protection and DNS work as on
 the Linux server (below). `--unblock` removes permanent protection if the window does not open.
 
 ## Command line
 
-`shuntway-cli.exe` (a separate download in the release, optional) controls a running Shuntway from a console or over
-SSH: `shuntway-cli status`, `on` / `off`, `mode`, `vpn`, `proxies`, `ports`, `port add|set|rm`, `check`, `subs`,
+`shuntway-cli` (a separate download in the release, optional: `shuntway-cli.exe` for Windows,
+`shuntway-cli-linux-x86_64` for Linux) controls a running Shuntway from a console or over SSH:
+`shuntway-cli status`, `on` / `off`, `mode`, `vpn`, `proxies`, `add`, `ports`, `port add|set|rm`, `check`, `subs`,
 `sub add|update`, `update` (Xray), `leak on|off`, `startup`, `log`, `export` / `import`. `shuntway-cli help` lists them;
 `--json` gives machine-readable output. It needs no administrator rights: Shuntway does the work, and it accepts
 commands only from your own account on this computer. Subscription links and keys are never printed.
+
+### Linux with a window: control from a console or another computer
+
+The AppImage does not give you the `shuntway-cli` command, so install it separately, from the same release:
+
+```
+sudo install -m 755 shuntway-cli-linux-x86_64 /usr/local/bin/shuntway-cli
+shuntway-cli status
+```
+
+Run it as the user whose Shuntway is running, without `sudo`. To control it from another computer, connect to this one
+over SSH as the same user (the SSH server must be on) and use the same commands. Turn on interception for the first
+time in the window: that is where Shuntway asks for the administrator password.
 
 ### Linux server (no window)
 
@@ -148,20 +179,20 @@ Shuntway exits or crashes, the table disappears by itself. Permanent protection 
 
 ## Build
 
-You need Windows 10/11 and a recent stable [Rust](https://rustup.rs/) (MSVC toolchain). On Linux,
-`cargo build --release` builds the window and `shuntway-cli` (needs `libfontconfig1-dev`), then
-`res/linux/build-appimage.sh <appimagetool>` makes the AppImage; the server alone builds without the window:
-`cargo build --release --no-default-features --bin shuntway-cli`.
+You need a recent stable [Rust](https://rustup.rs/): on Windows 10/11 with the MSVC toolchain, on Linux also
+`libfontconfig1-dev` (the Debian and Ubuntu package name).
 
 ```
 cargo build --release
 ```
 
-The result is `target\release\shuntway.exe` and `target\release\shuntway-cli.exe`. Run the tests with `cargo test`.
+This builds the window and `shuntway-cli` into `target/release`. On Linux, `res/linux/build-appimage.sh <appimagetool>`
+then makes the AppImage, and the server alone builds without the window:
+`cargo build --release --no-default-features --bin shuntway-cli`. Run the tests with `cargo test`.
 
 Interface strings are written in English in `ui/app.slint` (`@tr(...)`) and in the Rust code (`t!` / `tf!`
 macros, `src/i18n.rs`). The Russian translation of the window is in `translations/ru/LC_MESSAGES/shuntway.po`
-and is built into the exe.
+and is built into the program.
 
 ## Support the project
 

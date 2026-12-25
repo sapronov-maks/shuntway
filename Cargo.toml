@@ -2,7 +2,7 @@
 name = "shuntway"
 version = "0.2.1"
 edition = "2021"
-description = "Lightweight Xray client for Windows (and a Linux server without a window): every app, port and site gets its own exit"
+description = "Lightweight Xray client for Windows and Linux: every app, port and site gets its own exit"
 license = "GPL-3.0-only"
 repository = "https://github.com/sapronov-maks/shuntway"
 publish = false
