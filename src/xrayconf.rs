@@ -241,6 +241,19 @@ pub fn used_proxies(s: &Settings, busy: &[u16]) -> std::collections::BTreeSet<St
     rules(s, busy).iter().filter_map(|r| r["outboundTag"].as_str()).filter(|t| s.proxy(t).is_some()).map(String::from).collect()
 }
 
+/// С этой версии Xray понимает `firewall` у `freedom` (и предупреждает, что `blackhole` уберёт).
+const FIREWALL_SINCE: &str = "26.12.22";
+
+/// Выход «блок». Прежние версии `firewall` молча пропускают — заблокированное ушло бы напрямую, поэтому им (и когда
+/// версия неизвестна) — `blackhole`. `delay` 0 — рвать сразу, как `blackhole`: без него Xray держит соединение 30–90 с.
+fn block_outbound(xray: Option<&str>) -> Value {
+    if xray.is_some_and(|v| !crate::updater::newer(FIREWALL_SINCE, v)) {
+        json!({ "tag": BLOCK, "protocol": "freedom", "settings": { "firewall": [{ "action": "block", "delay": 0, "logLevel": "none" }] } })
+    } else {
+        json!({ "tag": BLOCK, "protocol": "blackhole" })
+    }
+}
+
 /// Выходы Xray: служебные + используемые прокси (`used_proxies`). Смена выхода у порта или правила — на лету
 /// (`App::apply_now`: добавить выход, заменить правила, убрать ненужный), без перезапуска Xray.
 pub fn outbounds(s: &Settings, busy: &[u16]) -> Vec<Value> {
@@ -255,7 +268,7 @@ pub fn outbounds(s: &Settings, busy: &[u16]) -> Vec<Value> {
             { "system": "windows", "network": "tcp", "level": "6", "opt": "5", "value": DIRECT_MAXRT_SECS.to_string(), "type": "int" }
         ] } });
     }
-    let mut v = vec![direct, json!({ "tag": BLOCK, "protocol": "blackhole" })];
+    let mut v = vec![direct, block_outbound(s.core_version.as_deref())];
     if s.needs_tun() {
         v.push(json!({ "tag": DNS_OUT, "protocol": "dns" }));
     }
@@ -302,7 +315,7 @@ mod linux {
         if !crate::sys::xray_marks() {
             return;
         }
-        for o in outbounds.iter_mut().filter(|o| !matches!(o["protocol"].as_str(), Some("blackhole" | "dns"))) {
+        for o in outbounds.iter_mut().filter(|o| o["tag"] != super::BLOCK && o["protocol"] != "dns") {
             o["streamSettings"]["sockopt"]["mark"] = json!(crate::sys::XRAY_MARK);
         }
     }
@@ -505,13 +518,18 @@ pub mod tests {
             eprintln!("{name}: Xray не найден, конфиг живым Xray НЕ проверен (задайте SW_TEST_XRAY)");
         }
         for (i, xray) in xrays.iter().enumerate() {
-            let f = std::env::temp_dir().join(format!("shuntway-test-{}-{name}-{i}.json", std::process::id()));
-            std::fs::write(&f, serde_json::to_string_pretty(config).unwrap()).unwrap();
-            let out = std::process::Command::new(xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
-            let _ = std::fs::remove_file(&f);
-            let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-            assert!(out.status.success() && text.contains("Configuration OK"), "{name}, {}: {text}", xray.display());
+            assert_accepted_by(xray, &format!("{name}-{i}"), config);
         }
+    }
+
+    /// Конфиг принимает этот Xray.
+    fn assert_accepted_by(xray: &std::path::Path, name: &str, config: &Value) {
+        let f = std::env::temp_dir().join(format!("shuntway-test-{}-{name}.json", std::process::id()));
+        std::fs::write(&f, serde_json::to_string_pretty(config).unwrap()).unwrap();
+        let out = std::process::Command::new(xray).args(["run", "-test", "-c"]).arg(&f).output().unwrap();
+        let _ = std::fs::remove_file(&f);
+        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("Configuration OK"), "{name}, {}: {text}", xray.display());
     }
 
     pub fn sample() -> Settings {
@@ -635,11 +653,39 @@ pub mod tests {
         s.mode = Mode::AllVpn;
         let tun = inbounds(&s, Caps { ipv6: true }, &[]).into_iter().find(|i| i["tag"] == TUN_TAG).unwrap();
         assert_eq!(tun["settings"]["autoSystemRoutingTable"], json!(["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]));
-        let outs = outbounds(&s, &[]);
-        assert!(outs.len() > 3);
-        for o in &outs {
-            let marked = o["streamSettings"]["sockopt"]["mark"] == crate::sys::XRAY_MARK;
-            assert_eq!(marked, !matches!(o["protocol"].as_str(), Some("blackhole" | "dns")), "{o}");
+        for version in [None, Some("26.12.22")] {
+            s.core_version = version.map(String::from);
+            let outs = outbounds(&s, &[]);
+            assert!(outs.len() > 3);
+            for o in &outs {
+                let marked = o["streamSettings"]["sockopt"]["mark"] == crate::sys::XRAY_MARK;
+                assert_eq!(marked, o["tag"] != BLOCK && o["protocol"] != "dns", "{o}");
+            }
+        }
+    }
+
+    /// «Блок»: новая запись — только версиям, которые её понимают; прежним и неизвестной — `blackhole`.
+    #[test]
+    fn block_follows_xray_version() {
+        let block = |v: Option<&str>| {
+            let mut s = sample();
+            s.core_version = v.map(String::from);
+            outbounds(&s, &[]).into_iter().find(|o| o["tag"] == BLOCK).unwrap()
+        };
+        for v in [None, Some(""), Some("26.10.31"), Some("26.11.9")] {
+            assert_eq!(block(v)["protocol"], "blackhole", "{v:?}");
+        }
+        for v in ["26.12.22", "27.1.5"] {
+            let o = block(Some(v));
+            assert_eq!(o["protocol"], "freedom", "{v}");
+            assert_eq!(o["settings"]["firewall"], json!([{ "action": "block", "delay": 0, "logLevel": "none" }]), "{v}");
+        }
+        // Каждая версия Xray принимает свою запись.
+        for xray in test_xrays() {
+            let mut s = sample();
+            s.core_version = crate::core::exe_version(&xray);
+            assert!(s.core_version.is_some(), "{}", xray.display());
+            assert_accepted_by(&xray, "block", &full_config(&s, Caps::default(), &[]));
         }
     }
 

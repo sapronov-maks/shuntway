@@ -3856,7 +3856,9 @@ fn build_window() -> AppWindow {
             // Прежняя версия сначала проверяет текущие настройки (`run -test`) — и при «Выключено», когда запуска нет.
             let cfg = paths::run_dir().join("rollback-test.json");
             let busy: Vec<u16> = a.busy.keys().copied().collect();
-            core::write_json(&cfg, &xrayconf::full_config(&a.s, a.caps, &busy))?;
+            // Конфиг — под проверяемую версию: запись части выходов от неё зависит (`xrayconf::outbounds`).
+            let next = Settings { core_version: Some(prev.clone()), ..a.s.clone() };
+            core::write_json(&cfg, &xrayconf::full_config(&next, a.caps, &busy))?;
             let tested = core::test_config(&paths::core_exe(&prev), &cfg);
             let _ = std::fs::remove_file(&cfg);
             if let Err(e) = tested {
