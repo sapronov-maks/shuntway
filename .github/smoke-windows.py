@@ -15,6 +15,9 @@ MARK = b"via-test-proxy"
 SITE, OTHER = "http://example.com/", "http://example.org/"
 APPDATA, LOCAL = Path(os.environ["APPDATA"]) / "Shuntway", Path(os.environ["LOCALAPPDATA"]) / "Shuntway"
 seen, failed = [], []
+# Прокси — на той же машине, а Shuntway не пускает её программы к известным серверам DNS: 1.1.1.1 — с другого адреса
+# Cloudflare (сертификат тот же). У настоящего прокси, на другой машине, этого нет.
+DOH = {"1.1.1.1": "162.159.36.1"}
 
 
 class Proxy(socketserver.BaseRequestHandler):
@@ -25,16 +28,19 @@ class Proxy(socketserver.BaseRequestHandler):
             if not d:
                 return
             head += d
+        head, rest = head.split(b"\r\n\r\n", 1)
         target = head.split()[1].decode()
         seen.append(target)
         host, port = target.rsplit(":", 1)
         s.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
         if port == "80":
-            s.recv(4096)
+            rest or s.recv(4096)
             s.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(MARK), MARK))
             return
         try:
-            up = socket.create_connection((host.strip("[]"), int(port)), 10)
+            up = socket.create_connection((DOH.get(host, host.strip("[]")), int(port)), 10)
+            up.settimeout(None)
+            up.sendall(rest)
         except OSError:
             return
 
@@ -150,10 +156,13 @@ def scenario(xray):
         ok(f"{v}: other sites stay direct", c == 0 and body and MARK not in body, e or repr(body[:80]))
         ok(f"{v}: other sites unseen by the proxy", not any("example.org" in t for t in seen))
 
+        ok(f"{v}: programs cannot bypass Shuntway DNS", curl("https://1.1.1.1/cdn-cgi/trace", "-k", "-m", "5")[0] != 0)
+
         code, text = cli("off")
         ok(f"{v}: off", code == 0, text[:500])
         back = wait(lambda: (lambda r: r[0] == 0 and r[1] and MARK not in r[1])(curl(SITE)), 30)
         ok(f"{v}: site is direct again", back, str(curl(SITE)))
+        ok(f"{v}: DNS servers are open again", curl("https://1.1.1.1/cdn-cgi/trace", "-k", "-m", "10")[0] == 0)
         log = cli("log", "200")[1]
         (OUT / f"log-{v}.txt").write_text(log, encoding="utf-8")
         ok(f"{v}: no deprecated settings", v == "26.11.9" or "deprecated" not in log, "see log")
