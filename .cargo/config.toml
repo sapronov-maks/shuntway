@@ -1,0 +1,4 @@
+# Windows: C++ runtime inside the exe. Without it a clean Windows (Server above all) has no VCRUNTIME140.dll and the
+# app does not start. The RUSTFLAGS variable, if set, replaces this line.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
