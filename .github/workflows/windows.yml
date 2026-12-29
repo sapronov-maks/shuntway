@@ -32,7 +32,7 @@ jobs:
             gh release download "v$v" -R XTLS/Xray-core -p Xray-windows-64.zip -p Xray-windows-64.zip.dgst -D "dl/$v"
             want=$(grep -iE '^SHA2?-?256' "dl/$v/Xray-windows-64.zip.dgst" | grep -oiE '[0-9a-f]{64}' | head -1)
             echo "$want  dl/$v/Xray-windows-64.zip" | sha256sum -c -
-            mkdir -p "xray/$v" && unzip -q "dl/$v/Xray-windows-64.zip" -d "xray/$v"
+            python -m zipfile -e "dl/$v/Xray-windows-64.zip" "xray/$v"
           done
       - name: Test
         run: |
@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Rust
         run: rustup toolchain install stable --profile minimal && rustup default stable
+      - *xray
       - name: Build
         run: cargo build --release --bins
       - name: Package
@@ -59,7 +60,6 @@ jobs:
         with:
           name: shuntway-windows
           path: out/
-      - *xray
       - name: Smoke test
         timeout-minutes: 10
         env:
