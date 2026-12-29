@@ -1,0 +1,75 @@
+# Windows: тесты на обеих версиях Xray, сборка exe и пробный запуск на Windows Server 2022 (.github/smoke-windows.py).
+# Только вручную. Готовые файлы — в артефакте shuntway-windows: к выпуску их прикладывают после проверки вживую.
+name: Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  XRAY_VERSIONS: 26.11.9 26.12.22
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - &xray
+        name: Xray
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for v in $XRAY_VERSIONS; do
+            gh release download "v$v" -R XTLS/Xray-core -p Xray-windows-64.zip -p Xray-windows-64.zip.dgst -D "dl/$v"
+            want=$(grep -iE '^SHA2?-?256' "dl/$v/Xray-windows-64.zip.dgst" | grep -oiE '[0-9a-f]{64}' | head -1)
+            echo "$want  dl/$v/Xray-windows-64.zip" | sha256sum -c -
+            mkdir -p "xray/$v" && unzip -q "dl/$v/Xray-windows-64.zip" -d "xray/$v"
+          done
+      - name: Test
+        run: |
+          list=""
+          for v in $XRAY_VERSIONS; do list="$list;$(cygpath -w "$PWD/xray/$v/xray.exe")"; done
+          SW_TEST_XRAY="${list#;}" cargo test
+      - name: Clippy
+        run: cargo clippy --all-targets
+
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Build
+        run: cargo build --release --bins
+      - name: Package
+        run: |
+          mkdir out && cp target/release/shuntway.exe target/release/shuntway-cli.exe out/
+          cd out && for f in shuntway.exe shuntway-cli.exe; do sha256sum -t "$f" > "$f.sha256"; done; cat ./*.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shuntway-windows
+          path: out/
+      - *xray
+      - name: Smoke test
+        timeout-minutes: 10
+        env:
+          SMOKE_OUT: smoke
+          PYTHONUTF8: 1
+        run: python .github/smoke-windows.py out $(for v in $XRAY_VERSIONS; do echo "xray/$v"; done)
+      - name: Smoke logs and window pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-windows
+          path: smoke/
+          if-no-files-found: ignore
